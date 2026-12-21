@@ -10,10 +10,11 @@ import {
   ProxyManager,
   type ProxyManagerOptions,
   ProxyNotFoundError,
+  type ResolvedProxy,
   ProxyUnavailableError,
 } from "../src/index.js";
 import { findIpAddress } from "../src/proxy/probe.js";
-import { createStore, createTempDir, ManualClock, randomSecret } from "./helpers/core.js";
+import { createStore, createTempDir, createVault, ManualClock, randomSecret } from "./helpers/core.js";
 import { startHttpProxy, startSilentServer, startSite, startSocks5Proxy, unusedPort } from "./helpers/network.js";
 
 function setup(options: Partial<ProxyManagerOptions> = {}) {
@@ -276,6 +277,136 @@ describe("circuit breaker", () => {
     const { manager } = setup();
     expect(await manager.reportProxyFailure("gone", "x")).toBeNull();
     expect(await manager.reportProxySuccess("gone")).toBeNull();
+  });
+});
+
+describe("half-open trial", () => {
+  /** Two managers with a database connection each, like two worker processes. */
+  function setupTwoWorkers(options: Partial<ProxyManagerOptions> = {}) {
+    const clock = new ManualClock();
+    const path = join(createTempDir(), "pool.sqlite");
+    const vault = createVault();
+    const workers = [1, 2].map(() => {
+      const store = createStore({ path, vault, clock: clock.read });
+      return { store, manager: new ProxyManager({ store, clock: clock.read, ...options }) };
+    });
+    const [first, second] = workers;
+    if (first === undefined || second === undefined) throw new Error("missing workers");
+    const addTrippedProxy = async (host = "a.test") => {
+      const proxy = await first.store.createProxy({ protocol: "http", host, port: 80 });
+      for (let count = 0; count < 3; count += 1) await first.manager.reportProxyFailure(proxy.id, "outage");
+      return proxy;
+    };
+    return { clock, first, second, addTrippedProxy };
+  }
+
+  async function settle(attempts: Promise<ResolvedProxy | null>[]) {
+    const results = await Promise.allSettled(attempts);
+    return {
+      won: results.flatMap((result) => (result.status === "fulfilled" && result.value !== null ? [result.value] : [])),
+      lost: results.flatMap((result): unknown[] => (result.status === "rejected" ? [result.reason] : [])),
+    };
+  }
+
+  it("lets one of six sessions on two connections through, and backs off one step if it fails", async () => {
+    const { clock, first, second, addTrippedProxy } = setupTwoWorkers();
+    const proxy = await addTrippedProxy();
+    const profiles = await Promise.all(Array.from({ length: 6 }, () => first.store.createProfile({ proxyId: proxy.id })));
+    clock.advance(60_000);
+
+    const { won, lost } = await settle(
+      profiles.map((profile, index) => (index % 2 === 0 ? first : second).manager.resolveForProfile(profile)),
+    );
+    expect(won).toHaveLength(1);
+    expect(won[0]).toMatchObject({ proxyId: proxy.id, probeClaimedUntil: clock.seconds + 180 });
+    expect(lost).toHaveLength(5);
+    for (const reason of lost) {
+      expect(reason).toBeInstanceOf(ProxyUnavailableError);
+      expect(reason).toMatchObject({ retryAt: clock.seconds + 60, message: expect.stringContaining("another session") });
+    }
+
+    expect(await second.manager.reportProxyFailure(proxy.id, "still down")).toMatchObject({
+      consecutiveFailures: 4,
+      cooldownUntil: clock.seconds + 120,
+      probeClaimedUntil: null,
+    });
+    await expect(first.manager.resolveForProfile(profiles[0]!)).rejects.toMatchObject({ retryAt: clock.seconds + 120 });
+  });
+
+  it("opens the proxy to everyone once the trial succeeds", async () => {
+    const { clock, first, second, addTrippedProxy } = setupTwoWorkers();
+    const proxy = await addTrippedProxy();
+    const profile = await first.store.createProfile({ proxyId: proxy.id });
+    clock.advance(60_000);
+    await first.manager.resolveForProfile(profile);
+    await first.manager.reportProxySuccess(proxy.id);
+    const { won } = await settle(Array.from({ length: 4 }, () => second.manager.resolveForProfile(profile)));
+    expect(won.map((resolved) => resolved.probeClaimedUntil)).toEqual([null, null, null, null]);
+  });
+
+  it("passes the trial on when the worker that claimed it crashed", async () => {
+    const { clock, first, second, addTrippedProxy } = setupTwoWorkers({ probeClaimTtlMs: 30_000 });
+    const proxy = await addTrippedProxy();
+    const profile = await first.store.createProfile({ proxyId: proxy.id });
+    clock.advance(60_000);
+    const crashed = await first.manager.resolveForProfile(profile);
+
+    clock.advance(29_000);
+    await expect(second.manager.resolveForProfile(profile)).rejects.toMatchObject({ retryAt: clock.seconds + 1 });
+    clock.advance(1_000);
+    const successor = await second.manager.resolveForProfile(profile);
+    expect(successor?.probeClaimedUntil).toBe(clock.seconds + 30);
+
+    // The first worker was only slow. Giving up its old claim must not end the new one.
+    await first.manager.releaseProbeClaim(crashed!);
+    await expect(first.manager.resolveForProfile(profile)).rejects.toThrow(/another session is trying it/);
+    await second.manager.releaseProbeClaim(successor!);
+    expect(await first.manager.resolveForProfile(profile)).toMatchObject({ proxyId: proxy.id });
+  });
+
+  it("gives the claim back if the proxy's credentials cannot be read", async () => {
+    const { clock, first, addTrippedProxy } = setupTwoWorkers();
+    const proxy = await addTrippedProxy();
+    const profile = await first.store.createProfile({ proxyId: proxy.id });
+    clock.advance(60_000);
+    vi.spyOn(first.store, "getProxyCredentials").mockRejectedValueOnce(new Error("bad key"));
+    await expect(first.manager.resolveForProfile(profile)).rejects.toThrow("bad key");
+    expect(await first.store.getProxy(proxy.id)).toMatchObject({ probeClaimedUntil: null });
+  });
+
+  it("offers a recovering proxy to a new profile as a last resort, to one profile at a time", async () => {
+    const { clock, first, second, addTrippedProxy } = setupTwoWorkers();
+    const proxy = await addTrippedProxy();
+    const profiles = await Promise.all(Array.from({ length: 6 }, () => first.store.createProfile()));
+    const resolveAll = () =>
+      settle(profiles.map((profile, index) => (index % 2 === 0 ? first : second).manager.resolveForProfile(profile)));
+
+    const early = await resolveAll();
+    expect(early.won).toEqual([]);
+    for (const reason of early.lost) expect(reason).toMatchObject({ retryAt: clock.seconds + 60 });
+
+    clock.advance(60_000);
+    const { won, lost } = await resolveAll();
+    expect(won).toMatchObject([{ proxyId: proxy.id, probeClaimedUntil: clock.seconds + 180 }]);
+    expect(lost).toHaveLength(5);
+    for (const reason of lost) expect(reason).toMatchObject({ code: "PROXY_UNAVAILABLE", retryAt: clock.seconds + 60 });
+    // The others are not tied to a proxy that may never recover.
+    expect((await first.store.listProxies()).items[0]?.assignedProfiles).toBe(1);
+
+    const healthy = await first.store.createProxy({ protocol: "http", host: "b.test", port: 80 });
+    expect(await first.manager.resolveForProfile(await first.store.createProfile())).toMatchObject({
+      proxyId: healthy.id,
+      probeClaimedUntil: null,
+    });
+  });
+
+  it("does not promise a recovery that needs an operator", async () => {
+    const { store, manager, addProxy } = setup();
+    await expect(manager.resolveForProfile(await store.createProfile())).rejects.not.toHaveProperty("retryAt", expect.any(Number));
+    const proxy = await addProxy("a.test");
+    await store.updateProxy(proxy.id, { status: "disabled" });
+    const bound = await store.createProfile({ proxyId: proxy.id });
+    await expect(manager.resolveForProfile(bound)).rejects.not.toHaveProperty("retryAt", expect.any(Number));
   });
 });
 

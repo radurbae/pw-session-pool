@@ -1,4 +1,4 @@
-import type { Page, Request } from "playwright";
+import type { APIResponse, BrowserContext, Page, Request, Response } from "playwright";
 import { errorChain } from "../errors.js";
 
 /** Chromium (`ERR_*`) and Firefox (`NS_ERROR_*`) errors that only the proxy can cause. */
@@ -48,6 +48,40 @@ export class NavigationFaultMonitor {
   get fault(): string | null {
     return this.#fault;
   }
+}
+
+/**
+ * Notices whether anything was answered through the context's proxy, which is what proves that
+ * the proxy works. Covers every page of the context as well as `context.request`.
+ *
+ * Playwright loads placeholder pages of its own when it reads the storage state, so ask before.
+ */
+export class ProxyTrafficMonitor {
+  #sawResponse = false;
+
+  constructor(context: BrowserContext) {
+    context.on("response", (response) => {
+      if (!response.fromServiceWorker() && cameThroughProxy(response)) this.#sawResponse = true;
+    });
+    // API requests emit no events. Playwright routes `get`, `post` and the rest through `fetch`.
+    const api = context.request;
+    const send = api.fetch.bind(api);
+    api.fetch = async (...args) => {
+      const response = await send(...args);
+      if (cameThroughProxy(response)) this.#sawResponse = true;
+      return response;
+    };
+  }
+
+  get sawResponse(): boolean {
+    return this.#sawResponse;
+  }
+}
+
+/** False for `data:` and `blob:` URLs, which never leave the browser, and for the proxy's own 407. */
+function cameThroughProxy(response: Response | APIResponse): boolean {
+  const url = response.url();
+  return url.startsWith("https:") || (url.startsWith("http:") && response.status() !== 407);
 }
 
 function isMainNavigation(request: Request, page: Page): boolean {

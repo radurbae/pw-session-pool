@@ -44,6 +44,9 @@ export class FakeBullQueue {
         if (job.state !== "active") throw new Error(`Job ${job.id} is not active`);
         this.#delay(job, timestamp);
       },
+      updateData: async (next) => {
+        job.data = next;
+      },
     };
     this.#jobs.push(job);
     this.#wakeWorkers(delayMs);

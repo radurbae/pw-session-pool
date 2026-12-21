@@ -19,7 +19,7 @@ import { type ProxyManager, proxySecrets } from "../proxy/manager.js";
 import type { LeaseResult, ProfileStore, SaveStateResult } from "../storage/store.js";
 import type { Profile, ResolvedProxy, StorageState } from "../types.js";
 import { type BrowserEngineAdapter, PlaywrightAdapter } from "./adapter.js";
-import { findProxyFault, NavigationFaultMonitor } from "./proxy-faults.js";
+import { findProxyFault, NavigationFaultMonitor, ProxyTrafficMonitor } from "./proxy-faults.js";
 import { type BrowserLoan, BrowserRecycler } from "./recycler.js";
 import { Semaphore } from "./semaphore.js";
 
@@ -44,6 +44,12 @@ export interface BrowserPoolOptions {
   setupTimeoutMs?: number;
   /** Time limit for reading the state and for closing a context or browser. Defaults to 10 seconds. */
   closeTimeoutMs?: number;
+  /**
+   * Saves IndexedDB with the session, and restores it. Many sites keep their login there, such as
+   * those using Firebase Authentication. Playwright cannot copy every value: `Blob` and `CryptoKey`
+   * come back empty. Set to false for sites that depend on those. Defaults to true.
+   */
+  includeIndexedDB?: boolean;
   /** How long a crashed process blocks its profiles. Renewed while a session runs. Defaults to 60 seconds. */
   leaseTtlMs?: number;
   logger?: Logger;
@@ -106,6 +112,7 @@ export class BrowserPool {
   readonly #jobTimeoutMs: number;
   readonly #setupTimeoutMs: number;
   readonly #closeTimeoutMs: number;
+  readonly #includeIndexedDB: boolean;
   readonly #leaseTtlMs: number;
   readonly #slots: Semaphore;
   readonly #browsers: BrowserRecycler;
@@ -126,6 +133,7 @@ export class BrowserPool {
     this.#jobTimeoutMs = positiveInt("jobTimeoutMs", options.jobTimeoutMs ?? 120_000);
     this.#setupTimeoutMs = positiveInt("setupTimeoutMs", options.setupTimeoutMs ?? 45_000);
     this.#closeTimeoutMs = positiveInt("closeTimeoutMs", options.closeTimeoutMs ?? 10_000);
+    this.#includeIndexedDB = options.includeIndexedDB ?? true;
     this.#leaseTtlMs = positiveInt("leaseTtlMs", options.leaseTtlMs ?? 60_000);
     this.#slots = new Semaphore(positiveInt("maxConcurrentContexts", options.maxConcurrentContexts ?? 6));
     this.#browsers = new BrowserRecycler({
@@ -270,22 +278,46 @@ export class BrowserPool {
 
     const proxy = await this.#proxyManager.resolveForProfile(profile);
     options.onProxyResolved?.(proxy?.proxyId ?? null);
+    try {
+      return await this.#runThroughProxy(profile, proxy, owner, handler, options, abort, startedAt);
+    } finally {
+      // A trial that said nothing about the proxy must not keep it blocked. After a report, this
+      // changes nothing.
+      if (proxy !== null) await this.#reportProxyHealth(() => this.#proxyManager.releaseProbeClaim(proxy));
+    }
+  }
+
+  async #runThroughProxy<T>(
+    profile: Profile,
+    proxy: ResolvedProxy | null,
+    owner: string,
+    handler: SessionHandler<T>,
+    options: SessionOptions,
+    abort: AbortController,
+    startedAt: number,
+  ): Promise<SessionOutcome<T>> {
+    const profileId = profile.id;
     const secrets = proxy === null ? [] : proxySecrets(proxy);
     const stored = await this.#store.loadState(profileId);
 
     let monitor: NavigationFaultMonitor | undefined;
+    let proxyWorked = false;
     try {
       const { result, savedState } = await this.#withContext(
         toContextOptions(profile, proxy, stored?.state),
         abort,
         async (context, page) => {
           monitor = new NavigationFaultMonitor(page);
+          const traffic = proxy === null ? null : new ProxyTrafficMonitor(context);
           const value = await this.#runHandler(handler, { page, context, profile, signal: abort.signal }, options, abort);
+          proxyWorked = traffic?.sawResponse === true && monitor.fault === null;
           const save = options.saveStateOnSuccess ?? true;
           return { result: value, savedState: save ? await this.#persistState(context, profileId, owner, abort) : null };
         },
       );
-      if (proxy !== null) await this.#reportProxyHealth(() => this.#proxyManager.reportProxySuccess(proxy.proxyId));
+      if (proxy !== null && proxyWorked) {
+        await this.#reportProxyHealth(() => this.#proxyManager.reportProxySuccess(proxy.proxyId));
+      }
       return {
         result,
         proxyId: proxy?.proxyId ?? null,
@@ -362,7 +394,7 @@ export class BrowserPool {
     abort: AbortController,
   ): Promise<SaveStateResult> {
     try {
-      const state = await withDeadline(context.storageState(), {
+      const state = await withDeadline(context.storageState({ indexedDB: this.#includeIndexedDB }), {
         timeoutMs: this.#closeTimeoutMs,
         signal: abort.signal,
         onTimeout: () => new Error(`Reading the session state took longer than ${this.#closeTimeoutMs} ms`),
@@ -372,9 +404,12 @@ export class BrowserPool {
     } catch (error) {
       if (abort.signal.aborted || hasErrorCode(error, "LEASE_LOST")) throw error;
       // Reporting success here would hide that the next run starts from an outdated session.
-      throw new SessionPoolError("STATE_PERSIST_FAILED", "The handler succeeded but its session state was not saved", {
-        cause: error,
-      });
+      const hint = String(error).includes("IndexedDB") ? ". Set includeIndexedDB to false to save it without IndexedDB" : "";
+      throw new SessionPoolError(
+        "STATE_PERSIST_FAILED",
+        `The handler succeeded but its session state was not saved${hint}`,
+        { cause: error },
+      );
     }
   }
 

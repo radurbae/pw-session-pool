@@ -3,15 +3,15 @@
 # pw-session-pool
 
 A self-hosted orchestrator for hundreds to thousands of stateful Playwright browser profiles on
-one ordinary server. Each profile keeps its own cookies, localStorage, browser environment and
-proxy from job to job. It does what paid multi-profile browser services do for automation that
+one ordinary server. Each profile keeps its own cookies, localStorage, IndexedDB, browser
+environment and proxy from job to job. It does what paid multi-profile browser services do for automation that
 you run yourself.
 
-- **Encrypted session vault.** Every profile's `storageState` (cookies and localStorage) and every
-  proxy credential is encrypted with AES-256-GCM before it reaches SQLite. Each ciphertext is
+- **Encrypted session vault.** Every profile's `storageState` (cookies, localStorage and IndexedDB) and
+  every proxy credential is encrypted with AES-256-GCM before it reaches SQLite. Each ciphertext is
   bound to its row, so it cannot be copied onto another profile.
-- **Fail-closed proxies.** A profile sticks to its proxy. If that proxy is unhealthy, disabled or
-  gone, the job fails with `PROXY_UNAVAILABLE` and never falls back to the server's own IP. A
+- **Fail-closed proxies.** A profile sticks to its proxy. If that proxy is unhealthy or disabled,
+  the job waits or fails with `PROXY_UNAVAILABLE` and never falls back to the server's own IP. A
   circuit breaker takes failing proxies out of rotation, and credentials are redacted from logs,
   errors and API responses. WebRTC cannot bypass the proxy either.
 - **One job per profile at a time.** A Redis lock plus a lease in SQLite. A job that finds its
@@ -82,8 +82,8 @@ locks. A job goes through these steps:
 
 ## Quickstart
 
-You need Node.js 20.18.1 or later, pnpm 10 and Redis 7. The repository has a Docker Compose file
-for Redis.
+You need Node.js 22 LTS or later (on the 22 line, 22.18 or later to work in this repository),
+pnpm 10 and Redis 7. The repository has a Docker Compose file for Redis.
 
 ### Try it
 
@@ -132,7 +132,7 @@ Every other profile requires a proxy and fails closed without one.
 ### On a Linux VPS
 
 ```sh
-# Node.js 22 LTS and pnpm 10 installed, Redis 7 running with maxmemory-policy noeviction
+# Node.js 22 LTS or later and pnpm 10 installed, Redis 7 running with maxmemory-policy noeviction
 pnpm install --frozen-lockfile
 pnpm browsers:install --with-deps    # also the system libraries Chromium needs, asks for sudo
 pnpm env:init                        # .env readable by its owner only
@@ -191,7 +191,7 @@ contains `state_enc`, `password_enc`, a proxy password or any cookie.
 | GET | `/v1/health` | Whether the API, SQLite and Redis are up: 200 or 503. Public, and without details. |
 | GET | `/v1/metrics` | Open contexts, waiting sessions, browsers, memory, profiles and proxies by status, queue depth, one entry per live worker |
 | POST | `/v1/proxies` | Add a proxy: `{"url": "http://user:pass@host:port"}` or `{"protocol", "host", "port", "username", "password"}`, plus `label` and `poolTag`. The credentials are encrypted at once. |
-| GET | `/v1/proxies` | List proxies with breaker state, last exit IP, latency and number of bound profiles. Filters: `status`, `pool_tag`, `limit`, `offset`. |
+| GET | `/v1/proxies` | List proxies with breaker state, last exit IP, latency, number of bound profiles and `probeClaimedUntil`: until when a session is trying an unhealthy proxy, or `null`. Filters: `status`, `pool_tag`, `limit`, `offset`. |
 | PATCH | `/v1/proxies/:id` | Change `label`, `poolTag`, or `status` to `healthy` or `disabled` |
 | POST | `/v1/proxies/:id/probe` | Make a request through the proxy now. Updates its breaker and exit IP. |
 | POST | `/v1/proxies/:id/reset` | Close the breaker: back to `healthy` |
@@ -253,6 +253,10 @@ export const handlers: JobHandlers = {
   goes. `parseJob()` fails the job at once with `JOB_INVALID` and names the invalid fields
   without their values. Payloads and return values are stored in Redis as plain JSON, so neither
   may contain passwords, tokens or cookies.
+- The session includes IndexedDB, where Firebase Authentication and others keep their login.
+  Playwright cannot copy `Blob` and `CryptoKey` values, so they come back as empty objects. If a
+  site depends on those, or keeps a lot of data there, pass `includeIndexedDB: false` to
+  `BrowserPool`. sessionStorage is never saved.
 - `signal` aborts on timeout, shutdown or loss of the profile lock. Pass it to anything that is
   not Playwright.
 - A handler may also be `{ run, timeoutMs, allowNeedsReauth }`. Login handlers set
@@ -262,9 +266,9 @@ What happens after an error depends on its code:
 
 | Outcome | Codes |
 | --- | --- |
-| Waits and tries again, without using an attempt | `PROFILE_LOCKED` (3 to 7 seconds), `PROFILE_COOLDOWN` (until the cooldown ends), and `LEASE_LOST`, `POOL_CLOSED` or `SESSION_ABORTED` before the handler started |
+| Waits and tries again, without using an attempt | `PROFILE_LOCKED` (3 to 7 seconds), `PROFILE_COOLDOWN` (until the cooldown ends), `PROXY_UNAVAILABLE` while the proxy cools down or another session tries it (at most `PROXY_MAX_DEFERRALS` times per job, then the job fails for good), and `LEASE_LOST`, `POOL_CLOSED` or `SESSION_ABORTED` before the handler started |
 | Fails at once | `JOB_INVALID`, `JOB_TYPE_UNKNOWN`, `PROFILE_DISABLED`, `PROFILE_NEEDS_REAUTH`, `PROFILE_NOT_FOUND`, `SESSION_EXPIRED`, `VAULT_DECRYPTION_FAILED` |
-| Retried with exponential backoff, 3 attempts by default | Everything else, such as an error thrown by the handler, `JOB_TIMEOUT`, `PROXY_UNAVAILABLE` and `PROXY_CONNECTION_FAILED` |
+| Retried with exponential backoff, 3 attempts by default | Everything else, such as an error thrown by the handler, `JOB_TIMEOUT`, `PROXY_CONNECTION_FAILED`, `QUEUE_UNAVAILABLE`, and `PROXY_UNAVAILABLE` if the proxy is disabled or missing |
 
 `SESSION_EXPIRED` also moves the profile to `needs_reauth`. Until a job type with
 `allowNeedsReauth` succeeds on it, other jobs for that profile fail at once.
@@ -280,7 +284,8 @@ SOCKS5 with a username is rejected. Use your provider's HTTP endpoint or IP allo
 
 A profile is bound to one proxy for good: the one given as `proxyId`, or else, on its first run,
 the healthy proxy with the fewest profiles in its `proxyPoolTag`. Profiles and proxies without a
-tag belong to the pool `default`. If the pool has no usable proxy, the run fails closed.
+tag belong to the pool `default`. If only unhealthy proxies are left, a new profile may be bound
+to one whose cooldown has ended, as its trial (see below). Otherwise the run fails closed.
 
 Its browser environment (user agent, viewport, scale factor, locale, time zone, color scheme) is
 stored when the profile is created, so it stays the same from run to run until a `PATCH`
@@ -294,13 +299,26 @@ Each proxy has a circuit breaker:
 | --- | --- |
 | `healthy` | In use |
 | `degraded` | Failed recently, but fewer than `PROXY_FAILURE_THRESHOLD` times in a row. Still in use. |
-| `unhealthy` | Out of rotation until its cooldown ends. The next session after that is the trial: success closes the breaker, failure reopens it for twice as long, up to 16 times `PROXY_BASE_COOLDOWN_SEC` and never more than an hour. |
+| `unhealthy` | Out of rotation until its cooldown ends. Exactly one session then gets to try it, across all workers: success closes the breaker, failure reopens it for twice as long, up to 16 times `PROXY_BASE_COOLDOWN_SEC` and never more than an hour. |
 | `disabled` | Taken out by an operator. Only `PATCH` or `reset` brings it back. |
 
-A profile whose proxy is not usable fails with `PROXY_UNAVAILABLE`. With
-`PROXY_ALLOW_POOL_FALLBACK=true` it moves to another healthy proxy of its pool for good instead,
+A session counts as a success for its proxy only if a response arrived through it. A trial that
+ends without a verdict passes to the next session. If its worker crashes, that happens after
+`probeClaimTtlMs`, which is `JOB_TIMEOUT_MS` plus one minute unless `ProxyManager` is told
+otherwise. While a trial runs, the API shows the end of that claim as the proxy's
+`probeClaimedUntil`. Otherwise the field is `null`.
+
+A profile whose proxy is not usable fails with `PROXY_UNAVAILABLE`. A job waits and tries again if
+the proxy may recover by itself, at most `PROXY_MAX_DEFERRALS` times (default 8). Then it fails
+for good. With `PROXY_ALLOW_POOL_FALLBACK=true` it moves to another healthy proxy of its pool for good instead,
 which changes its IP address. A profile with `requireProxy: true`, the default, never connects
 directly. Probes go through the proxy only, to `PROXY_PROBE_URL`.
+
+**Deleting a proxy** unbinds its profiles, even with `PROXY_ALLOW_POOL_FALLBACK=false`. On its next
+run, a profile that requires a proxy is bound for good to another one from its `proxyPoolTag`, so
+its IP address changes, or fails with `PROXY_UNAVAILABLE` if the pool has none. A profile with
+`requireProxy: false` connects directly. To keep profiles from moving, leave the fallback off and
+set the proxy to `disabled` instead of deleting it: jobs that require it then fail.
 
 ## Security
 
@@ -314,10 +332,10 @@ everything in Redis.
 
 **Secrets in output.** `redactSecrets()` runs over every log line, every error stored in SQLite
 or Redis, and every error message the API returns. It removes credentials in URLs
-(`http://user:pass@host`), `Authorization` and `Cookie` headers, cookie values, tokens and keys
-in `key=value` and JSON form, and the exact credentials of the proxy at hand. API responses use
-types that have no field for credentials in the first place. Configuration errors name the
-variable, never its value.
+(`http://user:pass@host`), `Authorization` and `Cookie` headers up to the end of the line, tokens
+and keys in `key=value` and JSON form, and the exact credentials of the proxy at hand. Error
+messages are cut to 4,096 characters first. API responses use types that have no field for
+credentials in the first place. Configuration errors name the variable, never its value.
 
 **Rotating `VAULT_MASTER_KEY`.** In this order:
 
@@ -326,8 +344,8 @@ variable, never its value.
    `VAULT_MASTER_KEY` and give it a new id, `VAULT_KEY_ID=v2`.
 3. Restart the API and every worker. From now on they write with `v2` and read both.
 4. Run `pnpm rotate-keys`, or `node apps/api/dist/rotate-keys.js` with the same environment. It
-   re-encrypts everything that still uses an old key. It is safe while the system runs, and safe
-   to repeat.
+   re-encrypts everything that still uses an old key, then checks that every row can be
+   decrypted, and fails if one cannot. It is safe while the system runs, and safe to repeat.
 5. Remove `VAULT_PREVIOUS_KEYS` and restart again. Keep the old key as long as you keep backups
    that were made before the rotation.
 
@@ -342,6 +360,17 @@ its owner can renew or release (Lua compare-and-set), and by a lease in SQLite. 
 postpones the job with `moveToDelayed`, which costs no attempt. Every context is closed in a
 `finally`, with a time limit on the close itself, so neither an exception nor a hung handler
 leaves a browser behind.
+
+**Chromium's sandbox** is off by default, as it is in Playwright. Turn it on if your profiles
+visit sites you do not trust:
+
+```ts
+const engine = new PlaywrightAdapter({ launchOptions: { chromiumSandbox: true } });
+const browserPool = new BrowserPool({ store, proxyManager, engine });
+```
+
+On Linux it needs a user other than root and unprivileged user namespaces, which Docker's default
+seccomp profile and Ubuntu 23.10 and later restrict. Without them Chromium does not start.
 
 ## Tuning memory on a 16 GB VPS
 
@@ -497,8 +526,8 @@ and proxies live in SQLite, so losing Redis loses queued jobs but no sessions.
 safe while it is in use, and keep `VAULT_MASTER_KEY` somewhere else. A backup without the key
 reveals no sessions. With the key, it reveals all of them.
 
-**Run history** grows by one row per attempt. `RUN_RETENTION_DAYS` makes the API delete older
-runs every six hours.
+**Run history** grows by one row per attempt, and by one each time a job waits for its proxy.
+`RUN_RETENTION_DAYS` makes the API delete older runs every six hours.
 
 **Scale.** The API and every worker open the same SQLite file, so they run on one machine. That
 machine can run as many worker processes as its memory allows. Spreading workers across
@@ -520,6 +549,7 @@ one, and `pnpm env:init` turns it into a `.env` with new keys.
 | `VAULT_KEY_ID`, `VAULT_PREVIOUS_KEYS` | `v1`, none | API, workers |
 | `PROXY_FAILURE_THRESHOLD`, `PROXY_BASE_COOLDOWN_SEC` | `3`, `60` | API, workers |
 | `PROXY_ALLOW_POOL_FALLBACK` | `false` | API, workers |
+| `PROXY_MAX_DEFERRALS` | `8` | workers |
 | `PROXY_PROBE_URL`, `PROXY_PROBE_TIMEOUT_MS` | `https://api.ipify.org?format=json`, `8000` | API |
 | `HEADLESS` | `true` | workers |
 | `MAX_CONCURRENT_CONTEXTS` | `6` | workers |
@@ -546,7 +576,7 @@ Without `REDIS_URL`, the queue tests run on an in-memory Redis. With it, they al
 Redis and BullMQ, including whole worker processes with real Chromium that are stopped with
 `SIGTERM`, `SIGINT` and `SIGKILL`. The core suite drives real headless Chromium through local
 proxies. `SKIP_BROWSER_TESTS=1` skips those tests on machines without Chromium. CI runs
-typecheck, tests and build on Node.js 20, 22 and 24, and the tests on real Redis and both demos
+typecheck, tests and build on Node.js 22 and 24, and the tests on real Redis and both demos
 on Node.js 22.
 
 The code follows a few rules: no `TODO`, `as any` or `@ts-ignore`, no empty `catch`, only

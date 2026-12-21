@@ -19,6 +19,7 @@ import {
   type ProfileStore,
   ProxyConnectionError,
   ProxyManager,
+  type SessionHandler,
 } from "../src/index.js";
 import { createStore, createTempDir, randomSecret } from "./helpers/core.js";
 import { startHttpProxy, startSite, unusedPort } from "./helpers/network.js";
@@ -117,6 +118,72 @@ describe.skipIf(skipBrowserTests)("BrowserPool with real Chromium", { timeout: 3
     await expect(viaApi).rejects.toThrow(ProxyConnectionError);
     expect(site.requests).toEqual([]);
     expect(await store.getProxy(proxy.id)).toMatchObject({ consecutiveFailures: 2, status: "degraded" });
+  });
+
+  it("restores IndexedDB in the next session unless told not to", async () => {
+    const site = await startStatefulSite();
+    const store = createStore();
+    const write = `new Promise((resolve, reject) => {
+      const request = indexedDB.open("auth", 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("users", { keyPath: "id" });
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const change = request.result.transaction("users", "readwrite");
+        change.objectStore("users").put({ id: 1, token: "kept", since: new Date(0) });
+        change.oncomplete = () => resolve(null);
+      };
+    })`;
+    const read = `(async () => {
+      if (!(await indexedDB.databases()).some(({ name }) => name === "auth")) return null;
+      return new Promise((resolve, reject) => {
+        const request = indexedDB.open("auth");
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+          const all = request.result.transaction("users").objectStore("users").getAll();
+          all.onsuccess = () => resolve(all.result);
+        };
+      });
+    })()`;
+    for (const includeIndexedDB of [true, false]) {
+      const profile = await store.createProfile({ requireProxy: false });
+      const pool = createPool(store, { includeIndexedDB });
+      const visit = (script: string) =>
+        pool.withProfileSession(profile.id, async ({ page }) => {
+          await page.goto(`${site.url}/page`);
+          return page.evaluate(script);
+        });
+      await visit(write);
+      const { result, savedState } = await visit(read);
+      expect(result).toEqual(includeIndexedDB ? [{ id: 1, token: "kept", since: new Date(0) }] : null);
+      if (includeIndexedDB) expect(savedState).toEqual({ changed: false, stateVersion: 1 });
+    }
+  });
+
+  it("credits the proxy only for answers that came through it", async () => {
+    const proxyServer = await startHttpProxy();
+    const site = await startStatefulSite();
+    const store = createStore();
+    const proxy = await store.createProxy({ protocol: "http", host: "127.0.0.1", port: proxyServer.port });
+    const profile = await store.createProfile({ proxyId: proxy.id });
+    const pool = createPool(store);
+    const degrade = () => store.updateProxyHealth(proxy.id, () => ({ status: "degraded", consecutiveFailures: 1 }));
+    const statusAfter = async (handler: SessionHandler<unknown>) => {
+      await degrade();
+      await pool.withProfileSession(profile.id, handler);
+      return (await store.getProxy(proxy.id))?.status;
+    };
+
+    expect(
+      await statusAfter(async ({ page }) => {
+        await page.goto(`${site.url}/page`);
+        await page.evaluate(`localStorage.setItem("a", "b")`);
+      }),
+    ).toBe("healthy");
+    // Playwright now loads placeholder pages for the saved origin. Those prove nothing.
+    expect(await statusAfter(() => undefined)).toBe("degraded");
+    expect(await statusAfter(({ page }) => page.goto("data:text/html,hello").then(() => undefined))).toBe("degraded");
+    expect(await statusAfter(({ page }) => page.request.get(`${site.url}/api`).then(() => undefined))).toBe("healthy");
+    expect(await statusAfter(({ context }) => context.request.post(`${site.url}/api`).then(() => undefined))).toBe("healthy");
   });
 
   it("recognises rejected proxy credentials on http and https", async () => {

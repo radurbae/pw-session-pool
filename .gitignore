@@ -16,6 +16,9 @@ data/
 *.sqlite-wal
 *.sqlite-shm
 *.sqlite-journal
+*.db
+*.db-wal
+*.db-shm
 
 # Logs, editors, OS
 *.log

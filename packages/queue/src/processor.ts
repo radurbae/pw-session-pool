@@ -4,6 +4,7 @@ import {
   findErrorCode,
   type Logger,
   type ProfileStore,
+  ProxyUnavailableError,
   redactSecrets,
   type SessionOutcome,
   SessionPoolError,
@@ -26,6 +27,8 @@ import type { HeldProfileLock, RedisProfileLock } from "./lock.js";
 
 const MAX_MESSAGE_LENGTH = 2_000;
 const MAX_STACK_LENGTH = 8_000;
+/** With the default cooldowns, these add up to more than an hour. */
+export const DEFAULT_MAX_PROXY_DEFERRALS = 8;
 
 /** Another attempt cannot succeed until somebody changes something, so none is made. */
 const PERMANENT_ERRORS: ReadonlySet<SessionPoolErrorCode> = new Set([
@@ -53,6 +56,7 @@ export interface ProcessableJob {
   data: unknown;
   attemptsMade: number;
   moveToDelayed(timestamp: number, token?: string): Promise<void>;
+  updateData(data: unknown): Promise<void>;
 }
 
 export interface SessionJobProcessorOptions {
@@ -62,6 +66,11 @@ export interface SessionJobProcessorOptions {
   handlers: JobHandlers;
   /** Range of the random wait before a job tries a busy profile again. Defaults to 3 to 7 seconds. */
   busyRetryDelayMs?: { min: number; max: number };
+  /**
+   * How often one job may wait for its proxy to recover, without using an attempt, before it
+   * fails for good. Keeps a dead proxy from delaying its jobs forever. Defaults to 8.
+   */
+  maxProxyDeferrals?: number;
   logger?: Logger;
 }
 
@@ -72,6 +81,7 @@ export class SessionJobProcessor {
   readonly #locks: RedisProfileLock;
   readonly #definitions: ReadonlyMap<string, JobDefinition>;
   readonly #busyRetryDelayMs: { min: number; max: number };
+  readonly #maxProxyDeferrals: number;
   readonly #logger: Logger;
 
   constructor(options: SessionJobProcessorOptions) {
@@ -85,6 +95,10 @@ export class SessionJobProcessor {
       }),
     );
     this.#busyRetryDelayMs = options.busyRetryDelayMs ?? { min: 3_000, max: 7_000 };
+    this.#maxProxyDeferrals = options.maxProxyDeferrals ?? DEFAULT_MAX_PROXY_DEFERRALS;
+    if (!Number.isInteger(this.#maxProxyDeferrals) || this.#maxProxyDeferrals < 0) {
+      throw new RangeError("maxProxyDeferrals must be a whole number, 0 or more");
+    }
     this.#logger = options.logger ?? silentLogger;
   }
 
@@ -101,7 +115,7 @@ export class SessionJobProcessor {
       attempt: job.attemptsMade + 1,
     });
 
-    const lock = await this.#locks.acquire(data.profileId);
+    const lock = await this.#callRedis(() => this.#locks.acquire(data.profileId), logger);
     if (lock === null) return this.#postpone(job, token, this.#busyRetryAt(), "PROFILE_LOCKED", logger);
     try {
       return await this.#runSession(job, token, data, definition, lock, logger);
@@ -169,6 +183,10 @@ export class SessionJobProcessor {
       const failure = toJobError(error, handlerStarted ? "HANDLER_ERROR" : "INTERNAL_ERROR");
       await run.finish(RUN_STATUS_BY_ERROR[failure.code] ?? "failed", failure);
       // Once the handler ran it may have changed something, so from there on every end counts.
+      if (!handlerStarted && failure.code === "PROXY_UNAVAILABLE") {
+        const proxyRetryAt = readRetryAt(error);
+        if (proxyRetryAt !== null) return this.#waitForProxy(job, token, data, error, proxyRetryAt, logger);
+      }
       const retryAt = handlerStarted ? null : this.#retryAtWithoutAttempt(error);
       if (retryAt !== null) return this.#postpone(job, token, retryAt, failure.code, logger);
       logger.warn("Job failed", { runId: run.id, error: failure });
@@ -187,6 +205,30 @@ export class SessionJobProcessor {
     };
   }
 
+  /** The proxy may recover by itself, so the job waits for that instead of using up its attempts. */
+  async #waitForProxy(
+    job: ProcessableJob,
+    token: string | undefined,
+    data: SessionJobData,
+    error: unknown,
+    retryAt: number,
+    logger: Logger,
+  ): Promise<never> {
+    const proxyDeferrals = (data.proxyDeferrals ?? 0) + 1;
+    if (proxyDeferrals > this.#maxProxyDeferrals) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const message = `${reason}. Gave up after waiting ${this.#maxProxyDeferrals} times`;
+      const failure = toJobError(new ProxyUnavailableError(message, { cause: error }), "PROXY_UNAVAILABLE", true);
+      logger.warn("Job failed, its proxy did not recover", { error: failure });
+      throw failure;
+    }
+    // Kept in Redis with the job, so the count holds across workers and restarts. Built from the
+    // raw data, which may have fields this version does not know.
+    await this.#callRedis(() => job.updateData({ ...Object(job.data), proxyDeferrals }), logger);
+    logger.info("Job waits for its proxy to recover", { proxyDeferrals, maxProxyDeferrals: this.#maxProxyDeferrals });
+    return this.#postpone(job, token, Math.max(Date.now(), retryAt) + this.#jitter(), "PROXY_UNAVAILABLE", logger);
+  }
+
   async #postpone(
     job: ProcessableJob,
     token: string | undefined,
@@ -195,9 +237,20 @@ export class SessionJobProcessor {
     logger: Logger,
   ): Promise<never> {
     logger.debug("Job postponed", { reason, retryAt: new Date(retryAt).toISOString() });
-    await job.moveToDelayed(retryAt, token);
+    await this.#callRedis(() => job.moveToDelayed(retryAt, token), logger);
     // Tells BullMQ the job was moved on purpose, so it neither completes nor fails it.
     throw new DelayedError();
+  }
+
+  /** BullMQ stores the message of whatever a processor throws, so it has to be redacted as well. */
+  async #callRedis<T>(work: () => Promise<T>, logger: Logger): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      const failure = toJobError(error, "QUEUE_UNAVAILABLE");
+      logger.error("Redis did not accept a change to the job or its lock", { error: failure });
+      throw failure;
+    }
   }
 
   /** When to try again (epoch ms) if the session could not start yet through no fault of the job. */
@@ -208,19 +261,28 @@ export class SessionJobProcessor {
       case "POOL_CLOSED":
       case "SESSION_ABORTED":
         return this.#busyRetryAt();
-      case "PROFILE_COOLDOWN": {
-        const retryAt = error instanceof Error && "retryAt" in error ? error.retryAt : null;
-        return typeof retryAt === "number" ? retryAt * 1_000 : this.#busyRetryAt();
-      }
+      case "PROFILE_COOLDOWN":
+        return readRetryAt(error) ?? this.#busyRetryAt();
       default:
         return null;
     }
   }
 
   #busyRetryAt(): number {
-    const { min, max } = this.#busyRetryDelayMs;
-    return Date.now() + Math.round(min + Math.random() * (max - min));
+    return Date.now() + this.#jitter();
   }
+
+  /** Spreads jobs that wait for the same thing. */
+  #jitter(): number {
+    const { min, max } = this.#busyRetryDelayMs;
+    return Math.round(min + Math.random() * (max - min));
+  }
+}
+
+/** The error's own `retryAt`, converted from epoch seconds to milliseconds. */
+function readRetryAt(error: unknown): number | null {
+  const retryAt = error instanceof Error && "retryAt" in error ? error.retryAt : null;
+  return typeof retryAt === "number" ? retryAt * 1_000 : null;
 }
 
 /** Keeps the `session_runs` row of one attempt. Trouble with it never changes the job's outcome. */
@@ -277,12 +339,13 @@ type JobError = Error & { code: SessionPoolErrorCode; reason: string };
  * The error handed to BullMQ, which keeps message and stack in Redis in plain text. Both are
  * redacted and cut to size, and the message starts with the error code.
  */
-function toJobError(error: unknown, fallbackCode: SessionPoolErrorCode): JobError {
+function toJobError(error: unknown, fallbackCode: SessionPoolErrorCode, isPermanent = false): JobError {
   const code = findErrorCode(error) ?? fallbackCode;
+  // Also cuts an oversized message before it redacts it, so this never blocks the event loop.
   const safe = redactSecrets(error instanceof Error ? error : new Error(String(error)));
   const reason = safe.message.slice(0, MAX_MESSAGE_LENGTH);
   const message = `${code}: ${reason}`;
-  const jobError = PERMANENT_ERRORS.has(code) ? new UnrecoverableError(message) : new Error(message);
+  const jobError = isPermanent || PERMANENT_ERRORS.has(code) ? new UnrecoverableError(message) : new Error(message);
   jobError.stack = (safe.stack ?? message).slice(0, MAX_STACK_LENGTH);
   return Object.assign(jobError, { code, reason });
 }

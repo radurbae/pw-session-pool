@@ -17,7 +17,11 @@ const jobDataShape = {
 };
 
 /** `job.data` in BullMQ. Unknown keys are dropped, so a newer producer does not break older workers. */
-export const sessionJobDataSchema = z.object(jobDataShape);
+export const sessionJobDataSchema = z.object({
+  ...jobDataShape,
+  /** How often the job already waited for its proxy to recover. Kept by the worker. */
+  proxyDeferrals: z.int().min(0).optional(),
+});
 export type SessionJobData = z.output<typeof sessionJobDataSchema>;
 
 /** Input of `SessionQueue.enqueue` and of `POST /v1/jobs`. */
@@ -26,7 +30,7 @@ export const enqueueInputSchema = z.strictObject({
   /** 1 runs first. Jobs without a priority run before every job that has one. */
   priority: z.int().min(0).max(2_097_151).optional(),
   delayMs: z.int().min(0).max(ONE_YEAR_MS).optional(),
-  /** How often the job may fail before it is given up. Waiting for a busy profile does not count. */
+  /** How often the job may fail before it is given up. Waiting for a busy profile or a proxy in cooldown does not count. */
   attempts: z.int().min(1).max(100).optional(),
 });
 export type EnqueueInput = z.input<typeof enqueueInputSchema>;

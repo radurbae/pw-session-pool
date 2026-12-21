@@ -68,7 +68,7 @@ describe("schema", () => {
 
     const raw = new Database(path);
     expect(raw.pragma("journal_mode", { simple: true })).toBe("wal");
-    expect(raw.pragma("user_version", { simple: true })).toBe(2);
+    expect(raw.pragma("user_version", { simple: true })).toBe(3);
     raw.close();
   });
 
@@ -369,6 +369,21 @@ describe("session state", () => {
     expect(await store.saveState(id, reordered)).toEqual({ changed: false, stateVersion: 1 });
   });
 
+  it("keeps IndexedDB, and ignores the order in which databases are listed", async () => {
+    const store = createStore();
+    const profile = await store.createProfile();
+    const withDatabases = (...names: string[]) =>
+      createState("a", {
+        origins: [
+          { origin: "https://site.test", localStorage: [], ...{ indexedDB: names.map((name) => ({ name, version: 1, stores: [] })) } },
+        ],
+      });
+    expect(await store.saveState(profile.id, withDatabases("a", "b"))).toEqual({ changed: true, stateVersion: 1 });
+    expect(await store.saveState(profile.id, withDatabases("b", "a"))).toEqual({ changed: false, stateVersion: 1 });
+    expect((await store.loadState(profile.id))?.state).toEqual(withDatabases("a", "b"));
+    expect(await store.saveState(profile.id, withDatabases("a"))).toEqual({ changed: true, stateVersion: 2 });
+  });
+
   it("refuses a write from a session that lost its lease", async () => {
     const clock = new ManualClock();
     const store = createStore({ clock: clock.read });
@@ -461,6 +476,22 @@ describe("session runs", () => {
 });
 
 describe("key rotation", () => {
+  it("does not report success if the key was replaced under the same id", async () => {
+    const path = join(createTempDir(), "pool.sqlite");
+    const before = createStore({ path });
+    await before.createProxy({ protocol: "http", host: "a.test", port: 80, username: "u", password: "old" });
+    const profile = await before.createProfile();
+    await before.saveState(profile.id, createState("old"));
+
+    const replaced = createStore({ path });
+    // Written with the new key already, so a look at the newest rows alone would find nothing wrong.
+    await replaced.createProxy({ protocol: "http", host: "b.test", port: 80, username: "u", password: "new" });
+    const rotation = replaced.rotateEncryption();
+    await expect(rotation).rejects.toThrow(VaultDecryptionError);
+    await expect(rotation).rejects.toThrow(/1 proxies and 1 saved sessions cannot be decrypted.*other than "v1"/);
+    expect((await before.loadState(profile.id))?.state).toEqual(createState("old"));
+  });
+
   it("re-encrypts everything so the old key can be dropped", async () => {
     const path = join(createTempDir(), "pool.sqlite");
     const oldKey = randomBytes(32);

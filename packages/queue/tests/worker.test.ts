@@ -6,6 +6,7 @@ import {
   createLogger,
   type CreateProfileInput,
   ProxyManager,
+  type ProxyManagerOptions,
   SessionExpiredError,
 } from "@pw-session-pool/core";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -26,6 +27,7 @@ const DIRECT: CreateProfileInput = { requireProxy: false };
 
 interface WorkerSetup extends Partial<SessionWorkerOptions> {
   pool?: Partial<BrowserPoolOptions>;
+  proxies?: Partial<ProxyManagerOptions>;
 }
 
 /** Workers share the database file and Redis, and nothing else, like separate processes would. */
@@ -36,12 +38,12 @@ async function setup(backend: QueueBackend) {
   const logs: string[] = [];
   const logger = createLogger({ level: "debug", write: (line) => logs.push(line) });
 
-  const startWorker = async (handlers: JobHandlers, { pool, ...options }: WorkerSetup = {}) => {
+  const startWorker = async (handlers: JobHandlers, { pool, proxies, ...options }: WorkerSetup = {}) => {
     const workerStore = createStore({ path, vault });
     const engine = new FakeEngine();
     const browserPool = new BrowserPool({
       store: workerStore,
-      proxyManager: new ProxyManager({ store: workerStore }),
+      proxyManager: new ProxyManager({ store: workerStore, ...proxies }),
       engine,
       logger,
       ...pool,
@@ -310,6 +312,75 @@ describe.each(BACKENDS)("SessionWorker ($name)", ({ create }) => {
     expect(await store.listRuns({ jobId: id })).toMatchObject([
       { status: "proxy_error", errorCode: "PROXY_UNAVAILABLE", proxyId: null },
     ]);
+    expect((await store.getProfile(profile.id))?.status).toBe("idle");
+  });
+
+  it("lets one job try a proxy after its cooldown, while the others wait without using an attempt", async () => {
+    const backend = create();
+    const { store, startWorker } = await setup(backend);
+    const proxy = await store.createProxy({ protocol: "http", host: "10.0.0.1", port: 8080 });
+    const now = Math.floor(Date.now() / 1_000);
+    await store.updateProxyHealth(proxy.id, () => ({
+      status: "unhealthy",
+      consecutiveFailures: 3,
+      cooldownUntil: now - 1,
+    }));
+    const profiles = await Promise.all(Array.from({ length: 6 }, () => store.createProfile({ proxyId: proxy.id })));
+
+    const othersWait = deferred();
+    const visit = vi.fn(async () => {
+      await othersWait.promise;
+      throw new Error("page.goto: net::ERR_PROXY_CONNECTION_FAILED");
+    });
+    // Two workers, each with its own database connection.
+    await startWorker({ visit });
+    await startWorker({ visit });
+    const ids = await Promise.all(
+      profiles.map(({ id }) => backend.enqueue({ profileId: id, jobType: "visit", attempts: 1 })),
+    );
+    const countDelayed = async () =>
+      (await Promise.all(ids.map((id) => backend.getJob(id)))).filter((job) => job.state === "delayed").length;
+    await vi.waitFor(async () => expect(await countDelayed()).toBe(5), { timeout: 5_000 });
+    othersWait.resolve();
+    await vi.waitFor(async () => expect(await store.getProxy(proxy.id)).toMatchObject({ consecutiveFailures: 4 }));
+
+    const { cooldownUntil } = (await store.getProxy(proxy.id)) ?? {};
+    // One step up from the first cooldown of 60 seconds, not one step for each of the six jobs.
+    expect((cooldownUntil ?? 0) - now).toBeGreaterThanOrEqual(120);
+    expect((cooldownUntil ?? 0) - now).toBeLessThan(130);
+    await vi.waitFor(async () => {
+      const jobs = await Promise.all(ids.map((id) => backend.getJob(id)));
+      expect(jobs.map((job) => [job.state, job.attemptsMade]).sort()).toEqual([
+        ...Array.from({ length: 5 }, () => ["delayed", 0]),
+        ["failed", 1],
+      ]);
+      for (const job of jobs) {
+        if (job.state === "delayed") expect((job.scheduledAt ?? 0) - now).toBeGreaterThanOrEqual(60);
+        else expect(job.error).toMatch(/^PROXY_CONNECTION_FAILED: /);
+      }
+    });
+    expect(visit).toHaveBeenCalledOnce();
+  });
+
+  it("gives up on a proxy that never recovers after a limited number of waits", async () => {
+    const backend = create();
+    const { store, startWorker, waitForJob } = await setup(backend);
+    const proxy = await store.createProxy({ protocol: "http", host: "10.0.0.1", port: 8080 });
+    const now = Math.floor(Date.now() / 1_000);
+    await store.updateProxyHealth(proxy.id, () => ({ status: "unhealthy", consecutiveFailures: 9, cooldownUntil: now - 1 }));
+    // Somebody else keeps trying it, so it stays out of reach while this test runs.
+    await store.claimProxyProbe(proxy.id, 60_000);
+    const profile = await store.createProfile({ proxyId: proxy.id });
+    const visit = vi.fn();
+    const { engine } = await startWorker({ visit }, { proxies: { baseCooldownSec: 1 }, maxProxyDeferrals: 2 });
+
+    const id = await backend.enqueue({ profileId: profile.id, jobType: "visit", attempts: 5 });
+    await waitForJob(id, { state: "delayed", attemptsMade: 0 });
+    const job = await waitForJob(id, { state: "failed", attemptsMade: 1 });
+    expect(job.error).toMatch(/^PROXY_UNAVAILABLE: Proxy .* another session is trying it\. Gave up after waiting 2 times$/);
+    expect((await store.listRuns({ jobId: id })).map((run) => run.status)).toEqual(["proxy_error", "proxy_error", "proxy_error"]);
+    expect(visit).not.toHaveBeenCalled();
+    expect(engine.launches).toEqual([]);
     expect((await store.getProfile(profile.id))?.status).toBe("idle");
   });
 

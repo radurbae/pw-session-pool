@@ -160,6 +160,16 @@ describe("redactSecrets", () => {
     ["bearer token", `sent Bearer ${pass}`, "sent Bearer [REDACTED]"],
     ["authorization header", `Authorization: Bearer ${pass}`, "Authorization: [REDACTED]"],
     ["proxy-authorization header", "Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA==", "Proxy-Authorization: [REDACTED]"],
+    ["digest header", `Proxy-Authorization: Digest username="${user}", response="${pass}"\nHost: a.test`, "Proxy-Authorization: [REDACTED]\nHost: a.test"],
+    ["header with a custom scheme", `Authorization: ApiKey ${pass}\r\nAccept: */*`, "Authorization: [REDACTED]\r\nAccept: */*"],
+    ["header without a scheme", `authorization: ${user}, ${pass}`, "authorization: [REDACTED]"],
+    ["header in JSON", `{"authorization":"Digest username=\\"${user}\\", response=\\"${pass}\\"","port":80}`, `{"authorization":[REDACTED],"port":80}`],
+    ["header in inspected output", `{ authorization: 'Digest response="${pass}"', port: 80 }`, "{ authorization: [REDACTED], port: 80 }"],
+    ["very long header", `authorization: Bearer ${"x".repeat(9_000)} ${pass}`, "authorization: [REDACTED]"],
+    ["@ before / in the password", `http://${user}:p@ss/w#${pass}@host.test:80`, "http://[REDACTED]@host.test:80"],
+    ["@ and / without a scheme", `${user}:p@ss/${pass}@host.test:80 down`, "[REDACTED]@host.test:80 down"],
+    ["e-mail as user, / in the password", `http://me@mail.test:${pass}/x@host.test:80`, "http://[REDACTED]@host.test:80"],
+    ["quoted value that was cut off", `{"password":"${pass} and mo`, `{"password":[REDACTED]`],
     ["basic credentials", "got Basic dXNlcjpwYXNzd29yZA==", "got Basic [REDACTED]"],
     ["cookie header", `cookie: sid=${pass}; theme=dark`, "cookie: [REDACTED]"],
     ["key=value", `password=${pass}&next=1`, "password=[REDACTED]&next=1"],
@@ -173,6 +183,7 @@ describe("redactSecrets", () => {
   it.each([
     "http://host.test:8080/path?q=1",
     "http://localhost:3000/@user/post",
+    "https://site.test/a:b@c",
     "    at run (file:///app/node_modules/.pnpm/playwright@1.66.1/node_modules/playwright/index.js:10:5)",
     "    at run (/app/node_modules/.pnpm/playwright@1.66.1/node_modules/playwright/index.js:10:5)",
     "page.goto: net::ERR_PROXY_CONNECTION_FAILED at http://site.test/",
@@ -229,6 +240,33 @@ describe("redactSecrets", () => {
       bytes: `[${pass.length} bytes]`,
       circular: { name: "loop", self: "[Circular]" },
     });
+  });
+
+  it("cuts an oversized error before redacting it, and keeps its stack frames", () => {
+    for (const part of ["=a:", "a.", "http://a:", 'password="', "word ", "x"]) {
+      const error = new Error(part.repeat(Math.ceil(1_000_000 / part.length)));
+      Object.assign(error, { body: error.message });
+      const startedAt = performance.now();
+      const copy = redactSecrets(error);
+      expect(performance.now() - startedAt).toBeLessThan(100);
+      expect(copy.message.length).toBeLessThanOrEqual(4_096);
+      expect(copy.message).toMatch(/… \[truncated\]$/);
+      expect(copy).toHaveProperty("body", copy.message);
+      expect(copy.stack).toContain("vault.test.ts");
+      expect(copy.stack?.length).toBeLessThan(10_000);
+    }
+  });
+
+  it("leaves no part of a credential behind where it cuts", () => {
+    const spaced = "correct horse battery staple";
+    const texts = [`http://${user}:${pass}@host.test`, `10.0.0.1:8080:${user}:${pass}`, `{"password":"${pass} ${pass}"}`, `via ${spaced} ok`];
+    for (const text of texts) {
+      for (let start = 4_096 - 120; start < 4_100; start += 1) {
+        const message = `${"word ".repeat(1_000).slice(0, start - 1)} ${text} ${"tail ".repeat(100)}`;
+        const result = redactSecrets(new Error(message), { secrets: [spaced] }).message;
+        for (const secret of [pass, user, "correct", "horse"]) expect(result).not.toContain(secret.slice(0, 7));
+      }
+    }
   });
 
   it("stays fast on hostile input", () => {

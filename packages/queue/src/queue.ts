@@ -24,7 +24,7 @@ export interface SessionJobStatus {
   jobType: string;
   state: SessionJobState;
   priority: number;
-  /** Attempts that ended. Waiting for a busy profile does not count. */
+  /** Attempts that ended. Waiting for a busy profile or a proxy in cooldown does not count. */
   attemptsMade: number;
   maxAttempts: number;
   /** Why the last attempt failed. Starts with an error code. */
@@ -100,6 +100,12 @@ export class SessionQueue {
     if (job === undefined) return null;
     const state = toKnownState(await this.#call(() => job.getState()));
     if (state === null) return null;
+    if (state === "completed" || state === "failed") {
+      // The job may have ended after it was read. Read it again, now that its outcome is stored,
+      // because callers stop asking once they see a final state.
+      const ended = await this.#call((queue) => queue.getJob(jobId));
+      return ended === undefined ? null : describeJob(ended, jobId, state, null);
+    }
     return describeJob(job, jobId, state, state === "delayed" ? await this.#dueAt(jobId) : null);
   }
 

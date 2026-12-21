@@ -16,8 +16,13 @@ export class SessionPoolError extends Error {
  * directly, so the server's own IP address is never exposed.
  */
 export class ProxyUnavailableError extends SessionPoolError {
-  constructor(message: string, options?: ErrorOptions) {
-    super("PROXY_UNAVAILABLE", message, options);
+  /** Unix epoch seconds after which a retry can succeed. Undefined if an operator has to act. */
+  readonly retryAt?: number;
+
+  constructor(message: string, options: ErrorOptions & { retryAt?: number | undefined } = {}) {
+    const { retryAt, ...rest } = options;
+    super("PROXY_UNAVAILABLE", message, rest);
+    if (retryAt !== undefined) this.retryAt = retryAt;
   }
 }
 

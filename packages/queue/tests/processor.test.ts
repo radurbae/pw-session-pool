@@ -9,6 +9,7 @@ import {
   type ProcessableJob,
   RedisProfileLock,
   SessionJobProcessor,
+  type SessionJobProcessorOptions,
 } from "../src/index.js";
 import { createState, createStore, deferred, randomSecret } from "../../core/tests/helpers/core.js";
 import { FakeEngine, fakeOf } from "../../core/tests/helpers/fake-engine.js";
@@ -16,17 +17,18 @@ import { FakeEngine, fakeOf } from "../../core/tests/helpers/fake-engine.js";
 const DIRECT: CreateProfileInput = { requireProxy: false };
 
 describe("SessionJobProcessor", () => {
-  function setupProcessor(handlers: JobHandlers) {
+  function setupProcessor(handlers: JobHandlers, options: Partial<SessionJobProcessorOptions> = {}) {
     const store = createStore();
     const engine = new FakeEngine();
     const browserPool = new BrowserPool({ store, proxyManager: new ProxyManager({ store }), engine });
     const redis = new RedisMock({ host: randomSecret("host") });
     const locks = new RedisProfileLock({ redis });
-    const processor = new SessionJobProcessor({ store, browserPool, locks, handlers });
+    const processor = new SessionJobProcessor({ store, browserPool, locks, handlers, ...options });
     onTestFinished(() => browserPool.close({ drainTimeoutMs: 1 }));
     const createJob = (data: unknown) => {
       const moveToDelayed = vi.fn<ProcessableJob["moveToDelayed"]>().mockResolvedValue(undefined);
-      return { id: "job-1", data, attemptsMade: 0, moveToDelayed } satisfies ProcessableJob;
+      const updateData = vi.fn<ProcessableJob["updateData"]>().mockResolvedValue(undefined);
+      return { id: "job-1", data, attemptsMade: 0, moveToDelayed, updateData } satisfies ProcessableJob;
     };
     return { store, engine, browserPool, locks, processor, createJob };
   }
@@ -105,6 +107,61 @@ describe("SessionJobProcessor", () => {
     expect(await store.listRuns({ jobId: "job-1" })).toMatchObject([
       { status: "aborted", errorCode: "SESSION_ABORTED" },
     ]);
+  });
+
+  it("waits for a proxy until its cooldown ends, and counts the waits in the job", async () => {
+    const { store, processor, createJob } = setupProcessor({ visit: () => undefined });
+    const proxy = await store.createProxy({ protocol: "http", host: "a.test", port: 80 });
+    const profile = await store.createProfile({ proxyId: proxy.id });
+    const cooldownUntil = Math.floor(Date.now() / 1_000) + 60;
+    await store.updateProxyHealth(proxy.id, () => ({ status: "unhealthy", cooldownUntil }));
+    const data = { profileId: profile.id, jobType: "visit", fromNewerProducer: true };
+
+    for (const proxyDeferrals of [undefined, 7]) {
+      const job = createJob({ ...data, proxyDeferrals });
+      await expect(processor.process(job, "token")).rejects.toThrow(DelayedError);
+      expect(job.updateData).toHaveBeenCalledWith({ ...data, proxyDeferrals: (proxyDeferrals ?? 0) + 1 });
+      const [timestamp = 0, token] = job.moveToDelayed.mock.calls[0] ?? [];
+      expect(token).toBe("token");
+      expect(timestamp - cooldownUntil * 1_000).toBeGreaterThanOrEqual(3_000);
+      expect(timestamp - cooldownUntil * 1_000).toBeLessThanOrEqual(7_000);
+    }
+
+    const last = createJob({ ...data, proxyDeferrals: 8 });
+    const error: unknown = await processor.process(last, "token").catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(UnrecoverableError);
+    expect(String(error)).toMatch(/PROXY_UNAVAILABLE: .*Gave up after waiting 8 times$/);
+    expect(last.moveToDelayed).not.toHaveBeenCalled();
+  });
+
+  it("uses an ordinary attempt if the proxy cannot recover by itself", async () => {
+    const { store, processor, createJob } = setupProcessor({ visit: () => undefined });
+    const job = createJob({ profileId: (await store.createProfile()).id, jobType: "visit" });
+    const error: unknown = await processor.process(job, "token").catch((reason: unknown) => reason);
+    expect(String(error)).toContain("PROXY_UNAVAILABLE: No usable proxy");
+    expect(error).not.toBeInstanceOf(UnrecoverableError);
+    expect(job.moveToDelayed).not.toHaveBeenCalled();
+    expect(() => setupProcessor({}, { maxProxyDeferrals: -1 })).toThrow(RangeError);
+  });
+
+  it("redacts and labels errors from Redis, and does not keep the lock", async () => {
+    const { store, locks, processor, createJob } = setupProcessor({ visit: () => undefined });
+    const password = randomSecret();
+    const broken = new Error(`connect ECONNREFUSED redis://:${password}@10.0.0.1:6379`);
+    const expected = "QUEUE_UNAVAILABLE: connect ECONNREFUSED redis://[REDACTED]@10.0.0.1:6379";
+    const cooling = await store.createProfile(DIRECT);
+    await store.updateProfile(cooling.id, { status: "cooldown", cooldownUntil: Math.floor(Date.now() / 1_000) + 60 });
+    const job = createJob({ profileId: cooling.id, jobType: "visit" });
+    job.moveToDelayed.mockRejectedValue(broken);
+    const run = () => processor.process(job, "token").catch((reason: unknown) => reason);
+
+    const postponing = await run();
+    expect(postponing).toMatchObject({ code: "QUEUE_UNAVAILABLE", message: expected });
+    expect(locks.heldCount).toBe(0);
+    vi.spyOn(locks, "acquire").mockRejectedValue(broken);
+    const locking = await run();
+    expect(locking).toMatchObject({ code: "QUEUE_UNAVAILABLE", message: expected });
+    for (const error of [postponing, locking]) expect((error as Error).stack).not.toContain(password);
   });
 
   it("releases the lock no matter how the job ends", async () => {

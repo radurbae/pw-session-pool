@@ -47,6 +47,8 @@ export interface SessionWorkerOptions {
   lockTtlMs?: number;
   /** Range of the random wait before a job tries a busy profile again. Defaults to 3 to 7 seconds. */
   busyRetryDelayMs?: { min: number; max: number };
+  /** How often a job waits for its proxy to recover before it fails for good. Defaults to 8. */
+  maxProxyDeferrals?: number;
   /** How long `shutdown()` waits for running sessions. Defaults to 25 seconds. */
   shutdownTimeoutMs?: number;
   /** Further BullMQ worker options, such as `limiter` or `lockDuration`. */
@@ -90,6 +92,7 @@ export class SessionWorker {
       locks: this.#locks,
       handlers,
       busyRetryDelayMs,
+      maxProxyDeferrals: options.maxProxyDeferrals,
       logger: this.#logger,
     });
     this.#stats = new WorkerStatsReporter({

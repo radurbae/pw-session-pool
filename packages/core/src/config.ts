@@ -37,6 +37,7 @@ export interface CoreConfig {
   proxy: {
     failureThreshold: number;
     baseCooldownSec: number;
+    probeClaimTtlMs: number;
     allowPoolFallbackOnStickyFailure: boolean;
     probeUrl: string;
     probeTimeoutMs: number;
@@ -64,6 +65,8 @@ export function loadCoreConfig(env: NodeJS.ProcessEnv = process.env): CoreConfig
     proxy: {
       failureThreshold: values.PROXY_FAILURE_THRESHOLD,
       baseCooldownSec: values.PROXY_BASE_COOLDOWN_SEC,
+      // A session takes up to a minute besides its handler, to start the browser and to save.
+      probeClaimTtlMs: values.JOB_TIMEOUT_MS + 60_000,
       allowPoolFallbackOnStickyFailure: values.PROXY_ALLOW_POOL_FALLBACK,
       probeUrl: values.PROXY_PROBE_URL,
       probeTimeoutMs: values.PROXY_PROBE_TIMEOUT_MS,

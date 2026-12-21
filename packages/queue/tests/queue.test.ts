@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createLogger } from "@pw-session-pool/core";
+import { Job, Queue, Worker } from "bullmq";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { unusedPort } from "../../core/tests/helpers/network.js";
 import { createRedisConnection, loadQueueConfig, SessionQueue } from "../src/index.js";
@@ -46,6 +47,7 @@ describe("SessionQueue without Redis", () => {
       { ...valid, delayMs: 0.5 },
       { ...valid, attempts: 0 },
       { ...valid, unknownOption: true },
+      { ...valid, proxyDeferrals: 0 },
     ];
     for (const input of invalid) {
       await expect(queue.enqueue(input)).rejects.toMatchObject({ code: "JOB_INVALID" });
@@ -62,6 +64,7 @@ describe("loadQueueConfig", () => {
       redisUrl: "redis://127.0.0.1:6379",
       keyPrefix: "pwsp",
       queueName: "sessions",
+      maxProxyDeferrals: 8,
       shutdownTimeoutMs: 25_000,
     });
     expect(() => loadQueueConfig({})).toThrow("REDIS_URL is required");
@@ -148,6 +151,47 @@ describe.skipIf(REDIS_URL === undefined)("SessionQueue with real Redis", () => {
     expect(await queue.getJob(ids[199]?.id ?? "")).toMatchObject({ profileId: "p199", state: "waiting" });
     expect(await queue.getJob(ids[10]?.id ?? "")).toMatchObject({ profileId: "p10", state: "prioritized", priority: 11 });
     expect(await queue.getCounts()).toMatchObject({ waiting: 100, prioritized: 100 });
+  });
+
+  it("never reports a final state without the outcome, even if the job ends between two reads", async () => {
+    const { redis, keyPrefix, queue } = setup();
+    const bull = new Queue("sessions", { connection: redis, prefix: keyPrefix });
+    const worker = new Worker("sessions", null, { connection: redis, prefix: keyPrefix });
+    onTestFinished(async () => {
+      await worker.close();
+      await bull.close();
+    });
+    const readWhileJobEnds = async (end: (job: Job) => Promise<unknown>) => {
+      const { id } = await queue.enqueue({ profileId: "p", jobType: "visit", attempts: 1 });
+      const active = await worker.getNextJob("token");
+      if (active === undefined) throw new Error("no job to run");
+      expect(active.id).toBe(id);
+      const getState = Job.prototype.getState;
+      vi.spyOn(Job.prototype, "getState").mockImplementationOnce(async function (this: Job) {
+        await end(active);
+        return getState.call(this);
+      });
+      return queue.getJob(id);
+    };
+
+    expect(await readWhileJobEnds((job) => job.moveToCompleted({ fine: true }, "token", false))).toMatchObject({
+      state: "completed",
+      result: { fine: true },
+      finishedAt: expect.any(Number),
+    });
+    expect(await readWhileJobEnds((job) => job.moveToFailed(new Error("HANDLER_ERROR: boom"), "token", false))).toMatchObject({
+      state: "failed",
+      attemptsMade: 1,
+      error: "HANDLER_ERROR: boom",
+      finishedAt: expect.any(Number),
+    });
+
+    const { id } = await queue.enqueue({ profileId: "p", jobType: "visit" });
+    vi.spyOn(Job.prototype, "getState").mockImplementationOnce(async () => {
+      await bull.remove(id);
+      return "completed";
+    });
+    expect(await queue.getJob(id)).toBeNull();
   });
 
   it("recovers if the connection breaks while BullMQ sets up", async () => {

@@ -12,8 +12,16 @@ export function serializeState(state: StorageState): string {
     origins: sortBy(state.origins, (origin) => [origin.origin]).map((origin) => ({
       ...origin,
       localStorage: sortBy(origin.localStorage, (item) => [item.name]),
+      ...sortedDatabases(origin),
     })),
   });
+}
+
+/** Playwright saves and restores `indexedDB`, but its type declarations leave the field out. */
+function sortedDatabases(origin: object): { indexedDB?: unknown[] } {
+  if (!("indexedDB" in origin) || !Array.isArray(origin.indexedDB)) return {};
+  const databases: { name?: unknown }[] = origin.indexedDB;
+  return { indexedDB: sortBy(databases, (database) => [String(database.name)]) };
 }
 
 export function parseState(json: string): StorageState {

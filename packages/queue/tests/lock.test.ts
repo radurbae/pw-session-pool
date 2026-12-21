@@ -50,17 +50,17 @@ describe.each(BACKENDS)("RedisProfileLock ($name)", ({ create }) => {
   });
 
   it("renews the lock for as long as it is held and stops after the release", async () => {
-    const { redis, key, newLock } = setup(150);
+    const { redis, key, newLock } = setup(600);
     const lock = await newLock().acquire(PROFILE);
-    await sleep(500);
+    await sleep(2_000);
     expect(await redis.get(key)).toBe(lock?.ownerToken);
     expect(lock?.signal.aborted).toBe(false);
 
     expect(await lock?.release()).toBe(true);
     expect(await redis.exists(key)).toBe(0);
     // A heartbeat that is still running would recognise its token and keep the key alive.
-    await redis.set(key, lock?.ownerToken ?? "", "PX", 100);
-    await sleep(200);
+    await redis.set(key, lock?.ownerToken ?? "", "PX", 400);
+    await sleep(800);
     expect(await redis.exists(key)).toBe(0);
     // Releasing twice must not touch a lock somebody took in between.
     await redis.set(key, "another owner");

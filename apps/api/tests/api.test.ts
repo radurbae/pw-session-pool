@@ -260,6 +260,7 @@ describe("proxies", () => {
       lastExitIp: null,
       lastLatencyMs: null,
       cooldownUntil: null,
+      probeClaimedUntil: null,
       createdAt: expect.any(Number),
       updatedAt: expect.any(Number),
     });

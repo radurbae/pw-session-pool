@@ -11,6 +11,7 @@ import {
   ProxyUnavailableError,
   SessionAbortedError,
   SessionExpiredError,
+  type SessionHandler,
   type SqliteProfileStore,
   startHeartbeat,
 } from "../src/index.js";
@@ -287,6 +288,23 @@ describe("state persistence", () => {
     expect(visit.savedState).toEqual({ changed: false, stateVersion: 1 });
   });
 
+  it("asks for IndexedDB unless told not to, and says so if that is what fails", async () => {
+    const { store, engine, pool } = setup();
+    const profile = await store.createProfile(DIRECT);
+    await pool.withProfileSession(profile.id, () => undefined);
+    engine.hooks.beforeStorageState = () => Promise.reject(new Error("Unable to serialize IndexedDB: Database name is empty"));
+    await expect(pool.withProfileSession(profile.id, () => undefined)).rejects.toMatchObject({
+      code: "STATE_PERSIST_FAILED",
+      message: expect.stringContaining("Set includeIndexedDB to false"),
+    });
+    expect(engine.contexts.map((context) => context.stateRequests)).toEqual([[{ indexedDB: true }], [{ indexedDB: true }]]);
+
+    const without = setup({ includeIndexedDB: false });
+    const other = await without.store.createProfile(DIRECT);
+    await without.pool.withProfileSession(other.id, () => undefined);
+    expect(without.engine.contexts[0]?.stateRequests).toEqual([{ indexedDB: false }]);
+  });
+
   it("can leave the stored state alone", async () => {
     const { store, pool } = setup();
     const profile = await store.createProfile(DIRECT);
@@ -515,8 +533,68 @@ describe("proxy failures", () => {
       throw new Error("button not found");
     });
     await expect(retried).rejects.toThrow("button not found");
-    await pool.withProfileSession(profile.id, () => undefined);
+    await pool.withProfileSession(profile.id, ({ page }) => fakeOf(page).emitRequest({ url: "https://site.test/", status: 200 }));
     expect(await store.getProxy(proxy.id)).toMatchObject({ consecutiveFailures: 0, status: "healthy" });
+  });
+
+  it.each<[string, SessionHandler<unknown>]>([
+    ["made no requests", () => undefined],
+    ["only used data: URLs", ({ page }) => fakeOf(page).emitRequest({ url: "data:text/html,hi", status: 200 })],
+    ["was served by a service worker", ({ page }) => fakeOf(page).emitRequest({ url: "https://site.test/", status: 200, fromServiceWorker: true })],
+    ["got the proxy's login page", ({ page }) => fakeOf(page).emitRequest({ url: "http://site.test/", status: 407 })],
+    [
+      "ended on a proxy error",
+      ({ page }) => {
+        fakeOf(page).emitRequest({ url: "https://site.test/", status: 200 });
+        fakeOf(page).emitRequest({ url: "https://site.test/", errorText: "net::ERR_TUNNEL_CONNECTION_FAILED" });
+      },
+    ],
+  ])("does not credit the proxy for a session that %s", async (_name, handler) => {
+    const { store, proxyManager, pool, proxy, profile } = await setupWithProxy();
+    await proxyManager.reportProxyFailure(proxy.id, "earlier");
+    await pool.withProfileSession(profile.id, handler);
+    expect(await store.getProxy(proxy.id)).toMatchObject({ consecutiveFailures: 1, status: "degraded" });
+  });
+
+  it.each<[string, SessionHandler<unknown>]>([
+    ["another page", async ({ context }) => fakeOf(await context.newPage()).emitRequest({ url: "https://site.test/", status: 200 })],
+    ["the API client", ({ context }) => context.request.get("https://site.test/api")],
+  ])("credits the proxy for an answer to %s", async (_name, handler) => {
+    const { store, proxyManager, pool, proxy, profile } = await setupWithProxy();
+    await proxyManager.reportProxyFailure(proxy.id, "earlier");
+    await pool.withProfileSession(profile.id, handler);
+    expect(await store.getProxy(proxy.id)).toMatchObject({ consecutiveFailures: 0, status: "healthy" });
+  });
+
+  it("ends the trial of a recovering proxy with whatever the session learned", async () => {
+    const { store, pool, proxy, profile } = await setupWithProxy();
+    const now = Math.floor(Date.now() / 1_000);
+    const halfOpen = () =>
+      store.updateProxyHealth(proxy.id, () => ({ status: "unhealthy", consecutiveFailures: 3, cooldownUntil: now - 1 }));
+    const during: unknown[] = [];
+    const observe = async () => during.push((await store.getProxy(proxy.id))?.probeClaimedUntil);
+
+    await halfOpen();
+    await pool.withProfileSession(profile.id, observe);
+    await expect(pool.withProfileSession(profile.id, () => Promise.reject(new Error("button not found")))).rejects.toThrow();
+    // Nothing was learned, so the breaker stays half open and the next session may try.
+    expect(await store.getProxy(proxy.id)).toMatchObject({ status: "unhealthy", consecutiveFailures: 3, probeClaimedUntil: null });
+    expect(during).toEqual([expect.any(Number)]);
+
+    vi.spyOn(store, "loadState").mockRejectedValueOnce(new Error("bad key"));
+    await expect(pool.withProfileSession(profile.id, () => undefined)).rejects.toThrow("bad key");
+    expect(await store.getProxy(proxy.id)).toMatchObject({ probeClaimedUntil: null });
+
+    const fail = () => Promise.reject(new Error("net::ERR_PROXY_CONNECTION_FAILED"));
+    await expect(pool.withProfileSession(profile.id, fail)).rejects.toThrow(ProxyConnectionError);
+    const failed = await store.getProxy(proxy.id);
+    expect(failed).toMatchObject({ status: "unhealthy", consecutiveFailures: 4, probeClaimedUntil: null });
+    expect((failed?.cooldownUntil ?? 0) - now).toBeGreaterThanOrEqual(120);
+    expect((failed?.cooldownUntil ?? 0) - now).toBeLessThan(130);
+
+    await halfOpen();
+    await pool.withProfileSession(profile.id, ({ page }) => fakeOf(page).emitRequest({ url: "https://site.test/", status: 200 }));
+    expect(await store.getProxy(proxy.id)).toMatchObject({ status: "healthy", probeClaimedUntil: null });
   });
 
   it("removes proxy credentials from errors and logs", async () => {

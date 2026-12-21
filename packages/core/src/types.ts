@@ -57,7 +57,7 @@ export type SessionPoolErrorCode = (typeof ERROR_CODES)[number];
 /** Milliseconds since the Unix epoch. Injectable so cooldowns and leases can be tested. */
 export type Clock = () => number;
 
-/** Cookies and localStorage in the exact shape the installed Playwright version produces. */
+/** Cookies, localStorage and IndexedDB in the exact shape the installed Playwright version produces. */
 export type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
 
 /**
@@ -79,6 +79,8 @@ export interface ProxyRecord {
   lastExitIp: string | null;
   lastLatencyMs: number | null;
   cooldownUntil: number | null;
+  /** Until then, one session is trying this proxy after its cooldown. Null if none is. */
+  probeClaimedUntil: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -100,6 +102,8 @@ export interface ResolvedProxy extends ProxyCredentials {
   port: number;
   /** `protocol://host:port`, never including credentials. */
   server: string;
+  /** Set if this session holds the claim to try an unhealthy proxy after its cooldown. */
+  probeClaimedUntil: number | null;
 }
 
 /** Everything about a saved session except its contents. */

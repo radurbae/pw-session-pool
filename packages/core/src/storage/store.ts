@@ -44,6 +44,12 @@ export type ProxyHealthUpdate = Partial<
   >
 >;
 
+export interface PoolBinding {
+  proxy: ProxyRecord;
+  /** True if the proxy is unhealthy and this call claimed the trial that follows its cooldown. */
+  probeClaimed: boolean;
+}
+
 export interface CreateProfileInput {
   externalKey?: string | null;
   label?: string;
@@ -147,11 +153,26 @@ export interface ProfileStore {
     update: (current: ProxyRecord) => ProxyHealthUpdate,
   ): Promise<ProxyRecord | null>;
   /**
+   * Claims the one trial an unhealthy proxy gets once its cooldown elapsed. Atomic across
+   * processes: of any number of callers, one gets the proxy and the others get null. The claim
+   * ends with the next health report, with `releaseProxyProbe`, or after `ttlMs`.
+   */
+  claimProxyProbe(proxyId: string, ttlMs: number): Promise<ProxyRecord | null>;
+  /** Gives up a claim that led to no result. `claimedUntil` identifies it, so a newer one stays. */
+  releaseProxyProbe(proxyId: string, claimedUntil: number): Promise<void>;
+  /**
    * Binds the profile to the least loaded usable proxy of its pool and returns that proxy.
    * Only acts while the profile is still bound to `expectedProxyId`. If another process
-   * rebound it first, that binding wins and is returned.
+   * rebound it first, that binding wins and is returned, whatever its proxy's status.
+   *
+   * With `probeClaimTtlMs`, an unhealthy proxy whose cooldown elapsed is the last resort. It is
+   * bound and claimed for a trial in one step.
    */
-  bindProxyFromPool(profileId: string, expectedProxyId: string | null): Promise<ProxyRecord | null>;
+  bindProxyFromPool(
+    profileId: string,
+    expectedProxyId: string | null,
+    options?: { probeClaimTtlMs?: number },
+  ): Promise<PoolBinding | null>;
 
   createProfile(input?: CreateProfileInput): Promise<Profile>;
   getProfile(profileId: string): Promise<Profile | null>;
@@ -178,6 +199,9 @@ export interface ProfileStore {
   pruneRuns(startedBefore: number): Promise<number>;
 
   getStats(): Promise<StoreStats>;
-  /** Re-encrypts everything still using a previous vault key, after which that key can be dropped. */
+  /**
+   * Re-encrypts everything still using a previous vault key, after which that key can be dropped.
+   * Rejects with a VaultDecryptionError if anything in the store cannot be decrypted at the end.
+   */
   rotateEncryption(): Promise<{ proxies: number; states: number }>;
 }

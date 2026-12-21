@@ -17,6 +17,7 @@ describe("loadCoreConfig", () => {
       proxy: {
         failureThreshold: 3,
         baseCooldownSec: 60,
+        probeClaimTtlMs: 180_000,
         allowPoolFallbackOnStickyFailure: false,
         probeUrl: "https://api.ipify.org?format=json",
         probeTimeoutMs: 8_000,
@@ -39,16 +40,17 @@ describe("loadCoreConfig", () => {
       PROXY_FAILURE_THRESHOLD: "5",
       PROXY_ALLOW_POOL_FALLBACK: "true",
       HEADLESS: "no",
+      MAX_JOBS_PER_BROWSER: "",
       MAX_CONCURRENT_CONTEXTS: "12",
-      JOB_TIMEOUT_MS: "",
+      JOB_TIMEOUT_MS: "600000",
       LOG_LEVEL: "debug",
       UNRELATED: "ignored",
     });
     expect(config).toMatchObject({
       logLevel: "debug",
       vault: { keyId: "v3", previousKeys: { v2: "a".repeat(64), v1: "b".repeat(64) } },
-      proxy: { failureThreshold: 5, allowPoolFallbackOnStickyFailure: true },
-      browser: { headless: false, maxConcurrentContexts: 12, jobTimeoutMs: 120_000 },
+      proxy: { failureThreshold: 5, allowPoolFallbackOnStickyFailure: true, probeClaimTtlMs: 660_000 },
+      browser: { headless: false, maxConcurrentContexts: 12, maxJobsPerBrowser: 50, jobTimeoutMs: 600_000 },
     });
     expect(() => new CryptoVault(config.vault)).not.toThrow();
   });

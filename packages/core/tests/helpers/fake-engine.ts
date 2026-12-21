@@ -6,6 +6,10 @@ export class FakePage extends EventEmitter {
   closed = false;
   readonly #frame = {};
 
+  constructor(readonly context: FakeContext) {
+    super();
+  }
+
   mainFrame(): object {
     return this.#frame;
   }
@@ -15,20 +19,38 @@ export class FakePage extends EventEmitter {
   }
 
   /** Replays the events Chromium emits for a navigation, or for a subresource. */
-  emitRequest(event: { url: string; status?: number; errorText?: string; isNavigation?: boolean }): void {
+  emitRequest(event: { url: string; status?: number; errorText?: string; isNavigation?: boolean; fromServiceWorker?: boolean }): void {
     const request = {
       url: () => event.url,
       isNavigationRequest: () => event.isNavigation ?? true,
       frame: () => this.#frame,
       failure: () => (event.errorText === undefined ? null : { errorText: event.errorText }),
     };
-    if (event.status !== undefined) this.emit("response", { status: () => event.status, request: () => request });
+    if (event.status !== undefined) {
+      const response = {
+        url: () => event.url,
+        status: () => event.status,
+        request: () => request,
+        fromServiceWorker: () => event.fromServiceWorker ?? false,
+      };
+      this.emit("response", response);
+      this.context.emit("response", response);
+    }
     if (event.errorText !== undefined) this.emit("requestfailed", request);
   }
 }
 
-export class FakeContext {
+export class FakeContext extends EventEmitter {
   readonly openPages: FakePage[] = [];
+  /** Answers every API request with this status, as `context.request` would. */
+  readonly request = {
+    fetch: async (url: string) => ({ url: () => url, status: () => 200 }),
+    get(url: string) {
+      return this.fetch(url);
+    },
+  };
+  /** What the pool asked for each time it read the state. */
+  readonly stateRequests: unknown[] = [];
   state: StorageState;
   closed = false;
 
@@ -36,6 +58,7 @@ export class FakeContext {
     readonly engine: FakeEngine,
     readonly options: BrowserContextOptions,
   ) {
+    super();
     this.state = typeof options.storageState === "object" ? options.storageState : { cookies: [], origins: [] };
     engine.openContexts += 1;
     engine.peakOpenContexts = Math.max(engine.peakOpenContexts, engine.openContexts);
@@ -46,12 +69,13 @@ export class FakeContext {
   }
 
   async newPage(): Promise<FakePage> {
-    const page = new FakePage();
+    const page = new FakePage(this);
     this.openPages.push(page);
     return page;
   }
 
-  async storageState(): Promise<StorageState> {
+  async storageState(options?: unknown): Promise<StorageState> {
+    this.stateRequests.push(options);
     await this.engine.hooks.beforeStorageState?.();
     return this.state;
   }

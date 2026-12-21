@@ -11,6 +11,7 @@ import {
   ProfileLockedError,
   ProfileNotFoundError,
   ProxyNotFoundError,
+  VaultDecryptionError,
 } from "../errors.js";
 import { createIdGenerator } from "../ids.js";
 import { type CreateProxyInput, validateProxyInput } from "../proxy/parser.js";
@@ -37,6 +38,7 @@ import type {
   LoadedState,
   PageRequest,
   PageResult,
+  PoolBinding,
   ProfileFilter,
   ProfilePatch,
   ProfileStore,
@@ -194,18 +196,44 @@ export class SqliteProfileStore implements ProfileStore {
     });
   }
 
-  async bindProxyFromPool(profileId: string, expectedProxyId: string | null): Promise<ProxyRecord | null> {
+  async claimProxyProbe(proxyId: string, ttlMs: number): Promise<ProxyRecord | null> {
+    const now = this.#now();
+    const row = this.#sql.claimProxyProbe.get({ id: proxyId, now, claimed_until: now + toSeconds(ttlMs) });
+    return row === undefined ? null : toProxy(row);
+  }
+
+  async releaseProxyProbe(proxyId: string, claimedUntil: number): Promise<void> {
+    this.#sql.releaseProxyProbe.run({ id: proxyId, claimed_until: claimedUntil });
+  }
+
+  async bindProxyFromPool(
+    profileId: string,
+    expectedProxyId: string | null,
+    options: { probeClaimTtlMs?: number } = {},
+  ): Promise<PoolBinding | null> {
     return this.#write(() => {
-      const profile = this.#sql.getProfile.get({ id: profileId, now: this.#now() });
+      const now = this.#now();
+      const profile = this.#sql.getProfile.get({ id: profileId, now });
       if (profile === undefined) throw new ProfileNotFoundError(profileId);
       if (profile.proxy_id !== expectedProxyId) {
         const bound = profile.proxy_id === null ? undefined : this.#sql.getProxy.get({ id: profile.proxy_id });
-        return bound === undefined ? null : toProxy(bound);
+        return bound === undefined ? null : { proxy: toProxy(bound), probeClaimed: false };
       }
-      const candidate = this.#sql.pickProxy.get({ pool_tag: profile.proxy_pool_tag, exclude_id: expectedProxyId });
+
+      const pool = { pool_tag: profile.proxy_pool_tag, exclude_id: expectedProxyId };
+      let candidate = this.#sql.pickProxy.get(pool);
+      let probeClaimed = false;
+      if (candidate === undefined && options.probeClaimTtlMs !== undefined) {
+        candidate = this.#sql.claimProxyProbeFromPool.get({
+          ...pool,
+          now,
+          claimed_until: now + toSeconds(options.probeClaimTtlMs),
+        });
+        probeClaimed = candidate !== undefined;
+      }
       if (candidate === undefined) return null;
-      this.#sql.bindProxy.run({ id: profileId, proxy_id: candidate.id, now: this.#now() });
-      return toProxy(candidate);
+      this.#sql.bindProxy.run({ id: profileId, proxy_id: candidate.id, now });
+      return { proxy: toProxy(candidate), probeClaimed };
     });
   }
 
@@ -479,7 +507,49 @@ export class SqliteProfileStore implements ProfileStore {
       await yieldToEventLoop();
     }
 
+    await this.#verifyEncryption();
     return { proxies, states };
+  }
+
+  /**
+   * A key that was replaced under the same id leaves nothing to rotate, yet makes older rows
+   * unreadable. Rows written since then are fine, so only reading every row reveals it.
+   */
+  async #verifyEncryption(): Promise<void> {
+    const unreadable = { proxies: 0, states: 0 };
+    const canDecrypt = (payload: string | null, aad: string): boolean => {
+      try {
+        if (payload !== null) this.#vault.decrypt(payload, aad);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    for (let after = "", rows; ; after = rows.at(-1)?.id ?? after) {
+      rows = this.#sql.credentialsAfter.all({ after, limit: ROTATION_BATCH_SIZE });
+      if (rows.length === 0) break;
+      for (const { id, username_enc, password_enc } of rows) {
+        const aad = proxyAad(id);
+        if (!canDecrypt(username_enc, aad) || !canDecrypt(password_enc, aad)) unreadable.proxies += 1;
+      }
+      await yieldToEventLoop();
+    }
+    for (let after = "", rows; ; after = rows.at(-1)?.profile_id ?? after) {
+      rows = this.#sql.statesAfter.all({ after, limit: ROTATION_BATCH_SIZE });
+      if (rows.length === 0) break;
+      for (const { profile_id, state_enc } of rows) {
+        if (!canDecrypt(state_enc, profileAad(profile_id))) unreadable.states += 1;
+      }
+      await yieldToEventLoop();
+    }
+
+    if (unreadable.proxies + unreadable.states === 0) return;
+    throw new VaultDecryptionError(
+      `${unreadable.proxies} proxies and ${unreadable.states} saved sessions cannot be decrypted. ` +
+        `If the master key was replaced without a new key id, choose an id other than "${this.#vault.keyId}" ` +
+        "for the new key and list the old key under its own id as a previous key",
+    );
   }
 
   // --- Helpers ---------------------------------------------------------------------------
@@ -536,6 +606,7 @@ interface ProxyRow {
   last_exit_ip: string | null;
   last_latency_ms: number | null;
   cooldown_until: number | null;
+  probe_claimed_until: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -608,6 +679,9 @@ const SELECT_PROFILE = `SELECT p.id, p.external_key, p.label, p.proxy_id, p.prox
 const PROFILE_WHERE = `(@status IS NULL OR ${EFFECTIVE_STATUS} = @status)
     AND (@pool_tag IS NULL OR p.proxy_pool_tag = @pool_tag)`;
 const PROXY_WHERE = "(@status IS NULL OR x.status = @status) AND (@pool_tag IS NULL OR x.pool_tag = @pool_tag)";
+/** The breaker is half open: the cooldown elapsed and no other session is trying the proxy. */
+const PROBE_DUE = `x.status = 'unhealthy' AND x.cooldown_until <= @now
+    AND (x.probe_claimed_until IS NULL OR x.probe_claimed_until <= @now)`;
 const ACTIVE_LOAD = "(SELECT COUNT(*) FROM profiles b WHERE b.proxy_id = x.id AND b.status <> 'disabled')";
 
 function prepareStatements(db: Database.Database) {
@@ -636,8 +710,10 @@ function prepareStatements(db: Database.Database) {
       },
       ProxyRow
     >(`UPDATE proxies SET label = @label, pool_tag = @pool_tag, status = @status,
-         consecutive_failures = @consecutive_failures, cooldown_until = @cooldown_until, updated_at = @now
+         consecutive_failures = @consecutive_failures, cooldown_until = @cooldown_until,
+         probe_claimed_until = CASE WHEN @status = 'unhealthy' THEN probe_claimed_until END, updated_at = @now
        WHERE id = @id RETURNING *`),
+    // Any report settles the trial: the breaker is either closed or cooling down again.
     updateProxyHealth: db.prepare<
       Pick<
         ProxyRow,
@@ -652,7 +728,7 @@ function prepareStatements(db: Database.Database) {
       ProxyRow
     >(`UPDATE proxies SET status = @status, consecutive_failures = @consecutive_failures,
          cooldown_until = @cooldown_until, last_checked_at = @last_checked_at, last_exit_ip = @last_exit_ip,
-         last_latency_ms = @last_latency_ms, updated_at = @now
+         last_latency_ms = @last_latency_ms, probe_claimed_until = NULL, updated_at = @now
        WHERE id = @id RETURNING *`),
     deleteProxy: db.prepare<{ id: string }>("DELETE FROM proxies WHERE id = @id"),
     countBoundProfiles: db.prepare<{ proxy_id: string }, { count: number }>(
@@ -663,6 +739,23 @@ function prepareStatements(db: Database.Database) {
        WHERE x.pool_tag = @pool_tag AND x.status IN ('healthy', 'degraded') AND x.id IS NOT @exclude_id
        ORDER BY x.status = 'healthy' DESC, ${ACTIVE_LOAD}, x.created_at, x.id
        LIMIT 1`,
+    ),
+    claimProxyProbe: db.prepare<{ id: string; now: number; claimed_until: number }, ProxyRow>(
+      `UPDATE proxies AS x SET probe_claimed_until = @claimed_until, updated_at = @now
+       WHERE x.id = @id AND ${PROBE_DUE} RETURNING *`,
+    ),
+    claimProxyProbeFromPool: db.prepare<
+      { pool_tag: string; exclude_id: string | null; now: number; claimed_until: number },
+      ProxyRow
+    >(`UPDATE proxies SET probe_claimed_until = @claimed_until, updated_at = @now
+       WHERE id = (
+         SELECT x.id FROM proxies x
+         WHERE x.pool_tag = @pool_tag AND x.id IS NOT @exclude_id AND ${PROBE_DUE}
+         ORDER BY x.consecutive_failures, ${ACTIVE_LOAD}, x.created_at, x.id
+         LIMIT 1)
+       RETURNING *`),
+    releaseProxyProbe: db.prepare<{ id: string; claimed_until: number }>(
+      "UPDATE proxies SET probe_claimed_until = NULL WHERE id = @id AND probe_claimed_until = @claimed_until",
     ),
     bindProxy: db.prepare<{ id: string; proxy_id: string; now: number }>(
       "UPDATE profiles SET proxy_id = @proxy_id, updated_at = @now WHERE id = @id",
@@ -814,6 +907,13 @@ function prepareStatements(db: Database.Database) {
       `SELECT profile_id, state_enc FROM profile_states
        WHERE substr(state_enc, 1, length(@key_prefix)) <> @key_prefix LIMIT @limit`,
     ),
+    credentialsAfter: db.prepare<
+      { after: string; limit: number },
+      Pick<ProxyRow, "id" | "username_enc" | "password_enc">
+    >("SELECT id, username_enc, password_enc FROM proxies WHERE id > @after ORDER BY id LIMIT @limit"),
+    statesAfter: db.prepare<{ after: string; limit: number }, Pick<StateRow, "profile_id" | "state_enc">>(
+      "SELECT profile_id, state_enc FROM profile_states WHERE profile_id > @after ORDER BY profile_id LIMIT @limit",
+    ),
     replaceState: db.prepare<{ profile_id: string; state_enc: string }>(
       "UPDATE profile_states SET state_enc = @state_enc WHERE profile_id = @profile_id",
     ),
@@ -854,6 +954,7 @@ function toProxy(row: ProxyRow): ProxyRecord {
     lastExitIp: row.last_exit_ip,
     lastLatencyMs: row.last_latency_ms,
     cooldownUntil: row.cooldown_until,
+    probeClaimedUntil: row.probe_claimed_until,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
