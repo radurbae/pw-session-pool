@@ -3,6 +3,26 @@
   "version": "0.1.0",
   "description": "BullMQ session queue and worker with distributed per-profile locking",
   "license": "MIT",
+  "homepage": "https://github.com/radurbae/pw-session-pool/tree/main/packages/queue#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/radurbae/pw-session-pool.git",
+    "directory": "packages/queue"
+  },
+  "bugs": {
+    "url": "https://github.com/radurbae/pw-session-pool/issues"
+  },
+  "keywords": [
+    "playwright",
+    "bullmq",
+    "redis",
+    "job-queue",
+    "worker",
+    "distributed-lock",
+    "session-pool",
+    "browser-automation",
+    "typescript"
+  ],
   "type": "module",
   "sideEffects": false,
   "engines": {

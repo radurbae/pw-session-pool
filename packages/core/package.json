@@ -3,6 +3,27 @@
   "version": "0.1.0",
   "description": "Encrypted storageState vault, fail-closed proxy manager and recycling browser pool for Playwright",
   "license": "MIT",
+  "homepage": "https://github.com/radurbae/pw-session-pool/tree/main/packages/core#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/radurbae/pw-session-pool.git",
+    "directory": "packages/core"
+  },
+  "bugs": {
+    "url": "https://github.com/radurbae/pw-session-pool/issues"
+  },
+  "keywords": [
+    "playwright",
+    "browser-pool",
+    "browser-automation",
+    "session",
+    "storage-state",
+    "proxy",
+    "circuit-breaker",
+    "aes-256-gcm",
+    "sqlite",
+    "typescript"
+  ],
   "type": "module",
   "sideEffects": false,
   "engines": {
