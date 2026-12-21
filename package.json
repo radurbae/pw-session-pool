@@ -1,0 +1,33 @@
+{
+  "name": "pw-session-pool-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted Playwright session and profile pool orchestrator",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": ">=20.18.1",
+    "pnpm": ">=10"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm -r run test",
+    "build": "pnpm -r run build",
+    "env:init": "node scripts/init-env.mjs",
+    "api:dev": "pnpm --filter @pw-session-pool/api dev",
+    "worker:dev": "pnpm --filter @pw-session-pool/example-stateful-worker dev",
+    "rotate-keys": "pnpm --filter @pw-session-pool/api rotate-keys",
+    "demo": "pnpm --filter @pw-session-pool/example-stateful-worker demo",
+    "demo:otp": "pnpm --filter @pw-session-pool/example-with-auto-otp demo",
+    "browsers:install": "pnpm --filter @pw-session-pool/core exec playwright install chromium-headless-shell",
+    "redis:up": "docker compose -f docker/docker-compose.dev.yml up -d --wait",
+    "redis:down": "docker compose -f docker/docker-compose.dev.yml down"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vite": "^7.0.0",
+    "vitest": "catalog:"
+  }
+}

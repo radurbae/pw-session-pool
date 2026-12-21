@@ -1,0 +1,29 @@
+{
+  "name": "@pw-session-pool/example-stateful-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A worker with a custom job handler whose browser sessions survive restarts",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "scripts": {
+    "demo": "tsx --conditions=pwsp-source demo/index.ts",
+    "dev": "node --conditions=pwsp-source --import tsx --env-file=../../.env src/worker.ts",
+    "start": "node dist/worker.js",
+    "typecheck": "tsc --noEmit",
+    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@pw-session-pool/core": "workspace:*",
+    "@pw-session-pool/queue": "workspace:*",
+    "playwright": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:"
+  }
+}

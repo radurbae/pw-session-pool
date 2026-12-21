@@ -1,0 +1,49 @@
+{
+  "name": "@pw-session-pool/core",
+  "version": "0.1.0",
+  "description": "Encrypted storageState vault, fail-closed proxy manager and recycling browser pool for Playwright",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "pwsp-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/copy-migrations.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "undici": "^7.30.5",
+    "zod": "catalog:"
+  },
+  "peerDependencies": {
+    "playwright": "^1.66.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "catalog:",
+    "playwright": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
