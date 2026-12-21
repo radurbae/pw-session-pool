@@ -1,0 +1,68 @@
+{
+  "name": "@pw-session-pool/queue",
+  "version": "0.1.0",
+  "description": "BullMQ session queue and worker with distributed per-profile locking",
+  "license": "MIT",
+  "homepage": "https://github.com/radurbae/pw-session-pool/tree/main/packages/queue#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/radurbae/pw-session-pool.git",
+    "directory": "packages/queue"
+  },
+  "bugs": {
+    "url": "https://github.com/radurbae/pw-session-pool/issues"
+  },
+  "keywords": [
+    "playwright",
+    "bullmq",
+    "redis",
+    "job-queue",
+    "worker",
+    "distributed-lock",
+    "session-pool",
+    "browser-automation",
+    "typescript"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "pwsp-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@pw-session-pool/core": "workspace:*",
+    "bullmq": "^5.81.6",
+    "ioredis": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@types/ioredis-mock": "^8.2.6",
+    "@types/node": "catalog:",
+    "ioredis-mock": "^8.13.1",
+    "playwright": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

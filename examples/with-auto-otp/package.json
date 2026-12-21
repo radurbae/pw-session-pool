@@ -1,0 +1,30 @@
+{
+  "name": "@pw-session-pool/example-with-auto-otp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Signs in with one-time codes from @cf-auto-otp/sdk and keeps the session encrypted",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "demo": "tsx --conditions=pwsp-source demo/index.ts",
+    "dev": "node --conditions=pwsp-source --import tsx --env-file=../../.env src/worker.ts",
+    "start": "node dist/worker.js",
+    "typecheck": "tsc --noEmit",
+    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@cf-auto-otp/sdk": "^0.1.0",
+    "@pw-session-pool/core": "workspace:*",
+    "@pw-session-pool/queue": "workspace:*",
+    "playwright": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:"
+  }
+}

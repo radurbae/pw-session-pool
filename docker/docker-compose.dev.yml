@@ -1,0 +1,29 @@
+# Redis for local development and for the integration tests.
+#   pnpm redis:up
+#   REDIS_URL=redis://127.0.0.1:6379 pnpm test
+name: pw-session-pool-dev
+
+services:
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      # BullMQ requires noeviction: an evicted key is a lost job or a lost profile lock.
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      # Loopback only. This dev Redis has no password.
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  redis-data:
